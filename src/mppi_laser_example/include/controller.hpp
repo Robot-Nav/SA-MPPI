@@ -125,7 +125,7 @@ public:
         critic_manager_->initializeCritics();
 
         optimizer_ = std::make_unique<Optimizer>();
-        optimizer_->initialize(settings_, motion_model_, critic_manager_.get());
+        optimizer_->initialize(settings_, motion_model_, critic_manager_.get(), esdf_critic_);
     }
 
     /**
@@ -190,10 +190,14 @@ public:
             path_.y(i) = path[i].y;
             path_.yaws(i) = path[i].theta;
         }
+        computePathPointsValidity(static_obstacles_);
     }
 
     /** @brief 设置全局路径（直接使用 Path 结构） */
-    void setPath(const Path & path) { path_ = path; }
+    void setPath(const Path & path) {
+        path_ = path;
+        computePathPointsValidity(static_obstacles_);
+    }
 
     /** @brief 设置动态障碍物列表 */
     void setDynamicObstacles(const std::vector<ObstaclePrediction> & obstacles) {
@@ -204,11 +208,13 @@ public:
      * @brief 更新静态障碍物点云，并传入当前机器人位姿用于栅格重建
      */
     void updateStaticObstacles(const std::vector<Point2D> & points, const Pose2D & robot_pose) {
-        if (obstacles_critic_)
+        if (obstacles_critic_ && obstacles_critic_->isEnabled())
             obstacles_critic_->setLaserPoints(points, robot_pose);
-        if (path_align_critic_)
-            path_align_critic_->setObstacles(&points, path_align_obstacle_check_radius_);
-        if (esdf_critic_)
+        if (path_align_critic_) {
+            static_obstacles_ = points;
+            path_align_critic_->setObstacles(&static_obstacles_, path_align_obstacle_check_radius_);
+        }
+        if (esdf_critic_ && esdf_critic_->active())
             esdf_critic_->setObstacles(points);
 
         computePathPointsValidity(points);
@@ -300,6 +306,7 @@ private:
     float robot_radius_ = 0.3f;
     float path_align_obstacle_check_radius_ = 0.15f;
     std::vector<bool> path_pts_valid_;
+    std::vector<Point2D> static_obstacles_;
 };
 
 } // namespace mppi

@@ -228,10 +228,9 @@ inline void ObstaclesCritic::score(CriticData & data)
 
     const size_t batch_size = data.trajectories.x.shape(0);
     const size_t traj_len = data.trajectories.x.shape(1);
-    Pose2D goal = data.path.getGoal();
+    Pose2D goal = data.goal ? *data.goal : data.path.getGoal();
     float dist_to_goal = std::hypot(data.state.pose.x - goal.x, data.state.pose.y - goal.y);
-    // 接近目标时跳过障碍物代价，便于最终收敛到目标点
-    if (dist_to_goal < near_goal_distance_) return;
+    const bool near_goal = dist_to_goal < near_goal_distance_;
 
     int collision_count = 0;
 
@@ -256,7 +255,7 @@ inline void ObstaclesCritic::score(CriticData & data)
                     break;
                 }
 
-                if (result.min_distance < inflation_radius_) {
+                if (!near_goal && result.min_distance < inflation_radius_) {
                     float d = result.min_distance - collision_margin_distance_;
                     if (d > 0) {
                         float exp_cost = repulsion_weight_ * std::exp(-cost_scaling_factor_ * d);
@@ -276,7 +275,7 @@ inline void ObstaclesCritic::score(CriticData & data)
                             trajectory_collide = true;
                             break;
                         }
-                        else if (dist < inflation_radius_)
+                        else if (!near_goal && dist < inflation_radius_)
                         {
                             float d = dist - collision_margin_distance_;
                             float exp_cost = repulsion_weight_ * std::exp(-cost_scaling_factor_ * d);
@@ -307,7 +306,7 @@ inline void ObstaclesCritic::score(CriticData & data)
                 {
                     trajectory_collide = true;
                 }
-                else if (min_dist < inflation_radius_)
+                else if (!near_goal && min_dist < inflation_radius_)
                 {
                     float d = min_dist - collision_margin_distance_;
                     float exp_cost = repulsion_weight_ * std::exp(-cost_scaling_factor_ * d);
@@ -321,6 +320,7 @@ inline void ObstaclesCritic::score(CriticData & data)
         }
 
         if (trajectory_collide) {
+            if (data.collisions) (*data.collisions)[i] = true;
             traj_cost = collision_cost_;
             collision_count++;
         }

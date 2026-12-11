@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# SA-MPPI / MPPI_C++ ROS1 Noetic 环境配置脚本
+# SA-MPPI ROS1 Noetic 环境配置脚本
 # 推荐在 Ubuntu 22.04 主机上运行，用 Docker 创建 Ubuntu 20.04 + ROS Noetic 环境。
 
 CONTAINER_NAME="sa_mppi_noetic"
 IMAGE_NAME="osrf/ros:noetic-desktop-full"
 WORKSPACE="/root/MPPI_ws_ros1sim"
 REPO_URL="https://github.com/Robot-Nav/SA-MPPI.git"
-REPO_BRANCH="MPPI_C++"
+REPO_BRANCH="SA-MPPI"
 
 echo "[1/7] 检查 Docker"
 
@@ -61,6 +61,7 @@ DEBIAN_FRONTEND=noninteractive apt install -y \
   git \
   build-essential \
   cmake \
+  libeigen3-dev \
   python3-pip \
   python3-rosdep \
   python3-catkin-tools \
@@ -68,26 +69,25 @@ DEBIAN_FRONTEND=noninteractive apt install -y \
   ros-noetic-rviz
 
 rosdep init 2>/dev/null || true
-rosdep update
+rosdep update --include-eol-distros --rosdistro noetic
 
 grep -qxF "source /opt/ros/noetic/setup.bash" ~/.bashrc || \
   echo "source /opt/ros/noetic/setup.bash" >> ~/.bashrc
 '
 
-echo "[6/7] 下载 SA-MPPI MPPI_C++ 分支和第三方头文件库"
+echo "[6/7] 下载 SA-MPPI 分支和第三方头文件库"
 $DOCKER_CMD exec "$CONTAINER_NAME" bash -lc "
 set -euo pipefail
 source /opt/ros/noetic/setup.bash
 
 if [ ! -d '$WORKSPACE/.git' ]; then
-    rm -rf '$WORKSPACE'
     git clone -b '$REPO_BRANCH' '$REPO_URL' '$WORKSPACE'
 fi
 
 cd '$WORKSPACE'
 git fetch origin
 git checkout '$REPO_BRANCH'
-git pull --ff-only || true
+git pull --ff-only
 
 cd '$WORKSPACE/src/mppi_laser_example'
 
@@ -113,7 +113,7 @@ set -euo pipefail
 source /opt/ros/noetic/setup.bash
 cd '$WORKSPACE'
 
-rosdep install --from-paths src --ignore-src -r -y || true
+rosdep install --from-paths src --ignore-src -r -y
 catkin_make -DCMAKE_BUILD_TYPE=Release
 
 grep -qxF \"source $WORKSPACE/devel/setup.bash\" ~/.bashrc || \
@@ -134,10 +134,7 @@ roscore
 另开终端进入容器，启动控制器：
 source $WORKSPACE/devel/setup.bash
 rosparam load \$(rospack find mppi_laser_example)/config/mppi_params.yaml
-rosrun mppi_laser_example mppi_ros1_node
-
-如果 mppi_ros1_node 不存在，查看实际可执行文件：
-find $WORKSPACE/devel/lib/mppi_laser_example -maxdepth 1 -type f -executable
+rosrun mppi_laser_example mppi_laser_example_node
 
 发布路径：
 source $WORKSPACE/devel/setup.bash

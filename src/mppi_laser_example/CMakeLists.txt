@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.1)
+cmake_minimum_required(VERSION 3.10)
 project(mppi_laser_example)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -16,7 +16,6 @@ find_package(catkin REQUIRED COMPONENTS
 
 catkin_package(
     INCLUDE_DIRS include
-    LIBRARIES ${PROJECT_NAME}
     CATKIN_DEPENDS roscpp nav_msgs geometry_msgs std_msgs sensor_msgs tf
 )
 
@@ -27,40 +26,34 @@ set(XTENSOR_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/xtl/include
 )
 
-# RC-ESDF 库路径
 set(RC_ESDF_DIR "$ENV{RC_ESDF_DIR}" CACHE PATH "Path to RC-ESDF library")
-if(NOT RC_ESDF_DIR OR NOT EXISTS "${RC_ESDF_DIR}/include/rc_esdf.h")
-    set(RC_ESDF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../RC-ESDF" CACHE PATH "Path to RC-ESDF library" FORCE)
+if(NOT RC_ESDF_DIR)
+    set(RC_ESDF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../RC-ESDF")
 endif()
-message(STATUS "RC-ESDF path: ${RC_ESDF_DIR}")
+if(NOT EXISTS "${RC_ESDF_DIR}/include/rc_esdf.h" OR
+   NOT EXISTS "${RC_ESDF_DIR}/src/rc_esdf.cpp")
+    message(FATAL_ERROR "RC-ESDF was not found at ${RC_ESDF_DIR}")
+endif()
 
 find_package(Eigen3 REQUIRED)
-
+find_package(Threads REQUIRED)
 option(RC_ESDF_VISUALIZE "Enable RC-ESDF visualization (requires OpenCV)" OFF)
+
+add_library(mppi_rc_esdf STATIC "${RC_ESDF_DIR}/src/rc_esdf.cpp")
+target_include_directories(mppi_rc_esdf PUBLIC "${RC_ESDF_DIR}/include")
+target_link_libraries(mppi_rc_esdf PUBLIC Eigen3::Eigen)
+
 if(RC_ESDF_VISUALIZE)
-    find_package(OpenCV REQUIRED)
-    add_definitions(-DRC_ESDF_VISUALIZE)
+    find_package(OpenCV REQUIRED COMPONENTS imgproc highgui)
+    target_compile_definitions(mppi_rc_esdf PRIVATE RC_ESDF_VISUALIZE)
+    target_include_directories(mppi_rc_esdf PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(mppi_rc_esdf PRIVATE ${OpenCV_LIBS})
 endif()
 
-include_directories(
-    include
-    ${catkin_INCLUDE_DIRS}
-    ${XTENSOR_INCLUDE_DIRS}
-    ${RC_ESDF_DIR}/include
-    ${EIGEN3_INCLUDE_DIRS}
-)
-
-add_executable(${PROJECT_NAME}_node
-    src/mppi_ros1_node.cpp
-    ${RC_ESDF_DIR}/src/rc_esdf.cpp
-)
-
-target_link_libraries(${PROJECT_NAME}_node
-    ${catkin_LIBRARIES}
-)
-if(RC_ESDF_VISUALIZE)
-    target_link_libraries(${PROJECT_NAME}_node ${OpenCV_LIBS})
-endif()
+add_executable(${PROJECT_NAME}_node src/mppi_ros1_node.cpp)
+target_include_directories(${PROJECT_NAME}_node PRIVATE include ${XTENSOR_INCLUDE_DIRS} ${catkin_INCLUDE_DIRS})
+target_link_libraries(${PROJECT_NAME}_node PRIVATE mppi_rc_esdf Threads::Threads ${catkin_LIBRARIES})
+install(TARGETS ${PROJECT_NAME}_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
 # 安装 Python 脚本为可执行
 catkin_install_python(PROGRAMS
@@ -79,3 +72,10 @@ install(DIRECTORY config/
 install(DIRECTORY scripts/
     DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts
 )
+
+if(CATKIN_ENABLE_TESTING)
+    add_executable(test_esdf_mppi test/test_esdf_mppi.cpp)
+    target_include_directories(test_esdf_mppi PRIVATE include ${XTENSOR_INCLUDE_DIRS})
+    target_link_libraries(test_esdf_mppi PRIVATE mppi_rc_esdf Threads::Threads)
+    add_test(NAME sa_mppi_esdf COMMAND test_esdf_mppi)
+endif()

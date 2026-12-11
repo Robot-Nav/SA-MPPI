@@ -3,11 +3,11 @@
 #include <nav_msgs/Odometry.h>
 #include <geometry_msgs/Twist.h>
 #include <sensor_msgs/LaserScan.h>
+#include <tf/transform_listener.h>
 
+#include <cmath>
 #include <memory>
-#include <thread>
-#include <atomic>
-#include <mutex>
+#include <string>
 #include <vector>
 #include <algorithm>
 
@@ -46,10 +46,10 @@ private:
         pnh_.param("time_steps", time_steps_tmp, 90);
         pnh_.param("iteration_count", iteration_count_tmp, 1);
         pnh_.param("thread_count", thread_count_tmp, 4);
-        settings.batch_size = static_cast<unsigned int>(batch_size_tmp);
-        settings.time_steps = static_cast<unsigned int>(time_steps_tmp);
-        settings.iteration_count = static_cast<unsigned int>(iteration_count_tmp);
-        settings.thread_count = static_cast<unsigned int>(thread_count_tmp);
+        settings.batch_size = static_cast<unsigned int>(std::max(1, batch_size_tmp));
+        settings.time_steps = static_cast<unsigned int>(std::max(1, time_steps_tmp));
+        settings.iteration_count = static_cast<unsigned int>(std::max(1, iteration_count_tmp));
+        settings.thread_count = static_cast<unsigned int>(std::max(1, thread_count_tmp));
 
         pnh_.param("model_dt", settings.model_dt, 0.05f);
         pnh_.param("temperature", settings.temperature, 0.3f);
@@ -271,7 +271,7 @@ private:
                 pnh_.param("esdf_footprint", esdf_footprint_vec, std::vector<double>());
 
                 std::vector<mppi::Point2D> esdf_footprint;
-                if (!esdf_footprint_vec.empty()) {
+                if (esdf_footprint_vec.size() % 2 == 0) {
                     for (size_t i = 0; i + 1 < esdf_footprint_vec.size(); i += 2) {
                         esdf_footprint.emplace_back(esdf_footprint_vec[i], esdf_footprint_vec[i+1]);
                     }
@@ -296,7 +296,7 @@ private:
                         ROS_INFO("ObstaclesCritic auto-disabled (ESDF takes over obstacle avoidance)");
                     }
                 } else {
-                    ROS_WARN("ESDF Critic failed to initialize (empty footprint?)");
+                    ROS_WARN("ESDF requires a valid simple polygon footprint");
                     critic->setEnabled(false);
                 }
             } else {
@@ -304,130 +304,110 @@ private:
             }
         }
 
-        // control_period_ms_ 是 int 类型
         pnh_.param("control_period_ms", control_period_ms_, 50);
+        control_period_ms_ = std::max(1, control_period_ms_);
+        pnh_.param("scan_timeout", scan_timeout_, 0.5);
     }
 
     void pathCallback(const nav_msgs::Path::ConstPtr& msg)
     {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        if (msg->poses.empty()) return;
-
-        std::vector<mppi::Pose2D> path_poses;
-        path_poses.reserve(msg->poses.size());
-        for (const auto & p : msg->poses) {
-            float yaw = std::atan2(2.0f * (p.pose.orientation.z * p.pose.orientation.w +
-                                            p.pose.orientation.x * p.pose.orientation.y),
-                                    1.0f - 2.0f * (p.pose.orientation.y * p.pose.orientation.y +
-                                                   p.pose.orientation.z * p.pose.orientation.z));
-            path_poses.emplace_back(p.pose.position.x, p.pose.position.y, yaw);
+        planning_frame_ = msg->header.frame_id;
+        std::vector<mppi::Pose2D> path;
+        path.reserve(msg->poses.size());
+        for (const auto& pose : msg->poses) {
+            path.emplace_back(pose.pose.position.x, pose.pose.position.y,
+                              tf::getYaw(pose.pose.orientation));
         }
-        controller_->setPath(path_poses);
-        path_received_ = true;
-        ROS_INFO("Path received with %zu points", msg->poses.size());
+        controller_->setPath(path);
     }
 
     void odomCallback(const nav_msgs::Odometry::ConstPtr& msg)
     {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        robot_pose_.x = msg->pose.pose.position.x;
-        robot_pose_.y = msg->pose.pose.position.y;
-        double yaw = std::atan2(2.0 * (msg->pose.pose.orientation.z * msg->pose.pose.orientation.w +
-                                        msg->pose.pose.orientation.x * msg->pose.pose.orientation.y),
-                                1.0 - 2.0 * (msg->pose.pose.orientation.y * msg->pose.pose.orientation.y +
-                                             msg->pose.pose.orientation.z * msg->pose.pose.orientation.z));
-        robot_pose_.theta = static_cast<float>(yaw);
-        robot_speed_.vx = msg->twist.twist.linear.x;
-        robot_speed_.vy = msg->twist.twist.linear.y;
-        robot_speed_.wz = msg->twist.twist.angular.z;
-        pose_received_ = true;
+        odometry_ = msg;
     }
 
     void scanCallback(const sensor_msgs::LaserScan::ConstPtr& msg)
     {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        laser_points_relative_.clear();
-        laser_points_relative_.reserve(msg->ranges.size());
+        scan_ = msg;
+        scan_received_at_ = ros::Time::now();
+    }
 
-        float angle = msg->angle_min;
-        for (size_t i = 0; i < msg->ranges.size(); ++i) {
-            float range = msg->ranges[i];
-            if (range >= msg->range_min && range <= msg->range_max && range < 4.0f) {
-                float x_l = range * std::cos(angle);
-                float y_l = range * std::sin(angle);
-                laser_points_relative_.emplace_back(x_l, y_l);
-            }
-            angle += msg->angle_increment;
-        }
+    tf::Transform transformTo(const std::string& target, const std::string& source,
+                              const ros::Time& stamp) const
+    {
+        if (target == source) return tf::Transform::getIdentity();
+        tf::StampedTransform transform;
+        tf_listener_.lookupTransform(target, source, stamp, transform);
+        return transform;
     }
 
     void controlLoop(const ros::TimerEvent&)
     {
-        if (!pose_received_ || !path_received_) {
+        if (!odometry_ || controller_->getPath().empty()) {
+            cmd_vel_pub_.publish(geometry_msgs::Twist());
+            return;
+        }
+        const std::string frame = planning_frame_.empty() ? odometry_->header.frame_id : planning_frame_;
+        const ros::Time now = ros::Time::now();
+        if (!scan_ || (scan_timeout_ > 0.0 &&
+                       (now - (scan_->header.stamp.isZero() ? scan_received_at_ :
+                                                             scan_->header.stamp)).toSec() > scan_timeout_)) {
+            cmd_vel_pub_.publish(geometry_msgs::Twist());
+            ROS_WARN_THROTTLE(1.0, "Waiting for a current laser scan");
             return;
         }
 
-        mppi::Pose2D goal = controller_->getPath().getGoal();
-        float dist_to_goal = std::hypot(robot_pose_.x - goal.x, robot_pose_.y - goal.y);
-        if (dist_to_goal < goal_tolerance_) {
-            geometry_msgs::Twist stop_msg;
-            cmd_vel_pub_.publish(stop_msg);
-            return;
-        }
-
-        // 将相对激光点转换到全局坐标系
-        std::vector<mppi::Point2D> global_points;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            global_points.reserve(laser_points_relative_.size());
-            float cos_theta = std::cos(robot_pose_.theta);
-            float sin_theta = std::sin(robot_pose_.theta);
-            float robot_x = robot_pose_.x;
-            float robot_y = robot_pose_.y;
-            for (const auto& pt : laser_points_relative_) {
-                float global_x = robot_x + pt.x * cos_theta - pt.y * sin_theta;
-                float global_y = robot_y + pt.x * sin_theta + pt.y * cos_theta;
-                global_points.emplace_back(global_x, global_y);
-            }
-        }
-
-        // 更新障碍物
-        controller_->updateStaticObstacles(global_points, robot_pose_);
-
-        mppi::Twist2D cmd;
         try {
-            cmd = controller_->computeVelocityCommands(robot_pose_, robot_speed_);
-        } catch (const std::exception & e) {
+            tf::Transform base;
+            tf::poseMsgToTF(odometry_->pose.pose, base);
+            base = transformTo(frame, odometry_->header.frame_id, odometry_->header.stamp) * base;
+            const mppi::Pose2D robot_pose(base.getOrigin().x(), base.getOrigin().y(),
+                                          tf::getYaw(base.getRotation()));
+            const auto& odom_twist = odometry_->twist.twist;
+            const mppi::Twist2D robot_speed(odom_twist.linear.x, odom_twist.linear.y,
+                                            odom_twist.angular.z);
+
+            const auto goal = controller_->getPath().getGoal();
+            if (std::hypot(robot_pose.x - goal.x, robot_pose.y - goal.y) < goal_tolerance_) {
+                cmd_vel_pub_.publish(geometry_msgs::Twist());
+                return;
+            }
+
+            const auto laser_to_plan = transformTo(frame, scan_->header.frame_id, scan_->header.stamp);
+            std::vector<mppi::Point2D> points;
+            points.reserve(scan_->ranges.size());
+            for (size_t i = 0; i < scan_->ranges.size(); ++i) {
+                const float range = scan_->ranges[i];
+                if (!std::isfinite(range) || range < scan_->range_min || range > scan_->range_max) continue;
+                const double angle = scan_->angle_min + i * scan_->angle_increment;
+                const auto p = laser_to_plan * tf::Vector3(range * std::cos(angle), range * std::sin(angle), 0);
+                points.emplace_back(p.x(), p.y());
+            }
+
+            controller_->updateStaticObstacles(points, robot_pose);
+            const auto cmd = controller_->computeVelocityCommands(robot_pose, robot_speed);
+            geometry_msgs::Twist twist;
+            twist.linear.x = cmd.vx;
+            twist.linear.y = cmd.vy;
+            twist.angular.z = cmd.wz;
+            cmd_vel_pub_.publish(twist);
+            publishDebugTrajectory(frame);
+        } catch (const tf::TransformException& e) {
+            ROS_WARN_THROTTLE(1.0, "MPPI transform unavailable: %s", e.what());
+            cmd_vel_pub_.publish(geometry_msgs::Twist());
+        } catch (const std::exception& e) {
             ROS_WARN_THROTTLE(1.0, "MPPI compute failed: %s", e.what());
-            // 当所有轨迹都碰撞时，输出零速度，让机器人停在原地
-            // 而不是抛出异常导致控制中断
-            geometry_msgs::Twist stop_msg;
-            stop_msg.linear.x = 0.0;
-            stop_msg.linear.y = 0.0;
-            stop_msg.angular.z = 0.0;
-            cmd_vel_pub_.publish(stop_msg);
-            
-            // 重置控制器状态，为下一次控制周期做准备
-            controller_->reset();
-            return;
+            cmd_vel_pub_.publish(geometry_msgs::Twist());
         }
-
-        geometry_msgs::Twist twist_msg;
-        twist_msg.linear.x = cmd.vx;
-        twist_msg.linear.y = cmd.vy;
-        twist_msg.angular.z = cmd.wz;
-        cmd_vel_pub_.publish(twist_msg);
-
-        publishDebugTrajectory();
     }
 
-    void publishDebugTrajectory()
+    void publishDebugTrajectory(const std::string& frame)
     {
         auto optimal_traj = controller_->getOptimizedTrajectory();
         size_t T = optimal_traj.shape(0);
         nav_msgs::Path path_msg;
         path_msg.header.stamp = ros::Time::now();
-        path_msg.header.frame_id = "map";
+        path_msg.header.frame_id = frame;
         path_msg.poses.resize(T);
         for (size_t i = 0; i < T; ++i) {
             path_msg.poses[i].header = path_msg.header;
@@ -440,20 +420,18 @@ private:
         debug_traj_pub_.publish(path_msg);
     }
 
-    // Members
     ros::NodeHandle nh_;
     ros::NodeHandle pnh_;
     std::unique_ptr<mppi::MPPIController> controller_;
-    mppi::Pose2D robot_pose_;
-    mppi::Twist2D robot_speed_;
-    std::vector<mppi::Point2D> laser_points_relative_;
-    std::atomic<bool> pose_received_{false};
-    std::atomic<bool> path_received_{false};
+    tf::TransformListener tf_listener_;
+    nav_msgs::Odometry::ConstPtr odometry_;
+    sensor_msgs::LaserScan::ConstPtr scan_;
+    ros::Time scan_received_at_;
+    std::string planning_frame_;
     int control_period_ms_;
     float prune_distance_ = 2.0f;
     float goal_tolerance_ = 0.30f;
-
-    std::mutex data_mutex_;
+    double scan_timeout_ = 0.5;
 
     ros::Subscriber path_sub_;
     ros::Subscriber odom_sub_;

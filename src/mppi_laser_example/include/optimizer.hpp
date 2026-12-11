@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <optional>
 #include <array>
+#include <limits>
 
 #include <xtensor/xtensor.hpp>
 #include <xtensor/xview.hpp>
@@ -30,6 +31,7 @@
 #include "motion_models.hpp"
 #include "critics/critic_data.hpp"
 #include "critics/critic_manager.hpp"
+#include "critics/esdf_critic.hpp"
 #include "tools/noise_generator.hpp"
 #include "tools/math_utils.hpp"
 
@@ -50,9 +52,20 @@ public:
      */
     void initialize(const OptimizerSettings & settings,
                     std::shared_ptr<MotionModel> motion_model,
-                    CriticManager * critic_manager)
+                    CriticManager * critic_manager,
+                    const EsdfCritic* esdf_critic = nullptr)
     {
+        const auto& sd = settings.sampling_std;
+        if (settings.batch_size == 0 || settings.time_steps == 0 ||
+            settings.iteration_count == 0 || settings.thread_count == 0 ||
+            !std::isfinite(settings.model_dt) || settings.model_dt <= 0.0f ||
+            !std::isfinite(settings.temperature) || settings.temperature <= 0.0f ||
+            !std::isfinite(sd.vx) || sd.vx < 0.0f || !std::isfinite(sd.vy) || sd.vy < 0.0f ||
+            !std::isfinite(sd.wz) || sd.wz < 0.0f) {
+            throw std::invalid_argument("Invalid MPPI optimizer settings");
+        }
         settings_ = settings;
+        esdf_critic_ = esdf_critic;
         motion_model_ = motion_model;
         critic_manager_ = critic_manager;
 
@@ -75,7 +88,8 @@ public:
         settings_.constraints = settings_.base_constraints;
         costs_ = xt::zeros<float>({settings_.batch_size});
         generated_trajectories_.reset(settings_.batch_size, settings_.time_steps);
-        last_control_ = {0.0f, 0.0f, 0.0f};
+        nominal_state_.reset(1, settings_.time_steps);
+        nominal_trajectory_.reset(1, settings_.time_steps);
         control_history_[0] = {0.0f, 0.0f, 0.0f};
         control_history_[1] = {0.0f, 0.0f, 0.0f};
         control_history_[2] = {0.0f, 0.0f, 0.0f};
@@ -93,53 +107,50 @@ public:
     Twist2D evalControl(const Pose2D & robot_pose, const Twist2D & robot_speed, const Path & path,
                         const std::vector<bool> * path_pts_valid = nullptr)
     {
+        if (path.empty()) return {};
+        if (!std::isfinite(robot_pose.x) || !std::isfinite(robot_pose.y) ||
+            !std::isfinite(robot_pose.theta) || !std::isfinite(robot_speed.vx) ||
+            !std::isfinite(robot_speed.vy) || !std::isfinite(robot_speed.wz)) {
+            throw std::invalid_argument("MPPI requires finite odometry");
+        }
         prepare(robot_pose, robot_speed, path, path_pts_valid);
 
-        float prev_min_cost = std::numeric_limits<float>::max();
-        bool all_trajectories_collide = false;
-        bool fail_flag = false;
-
+        const bool check_esdf = esdf_critic_ && esdf_critic_->active();
+        float prev_min_cost = std::numeric_limits<float>::infinity();
         for (size_t iter = 0; iter < settings_.iteration_count; ++iter) {
-            optimize(fail_flag);
-
-            float current_min_cost = xt::amin(costs_)(0);
-            if (std::abs(prev_min_cost - current_min_cost) < 0.01f && current_min_cost < 100.0f) {
-                break;
-            }
-            prev_min_cost = current_min_cost;
-
-            size_t best_idx = xt::argmin(costs_)(0);
-            bool best_trajectory_collide = (costs_(best_idx) >= settings_.constraints.collision_cost_threshold);
-
-            all_trajectories_collide = fail_flag || checkAllTrajectoriesCollide();
-
-            if (best_trajectory_collide || all_trajectories_collide) {
-                if (!fallback(fail_flag)) {
-                    throw std::runtime_error("Optimizer failed to compute path: all trajectories collide after maximum retries");
-                }
-                // 碰撞后重置控制序列，避免基于危险控制序列继续采样
+            float min_cost = optimize();
+            for (int retry = 0; !std::isfinite(min_cost) && retry < settings_.retry_attempt_limit; ++retry) {
                 control_sequence_.reset(settings_.time_steps);
-                prepare(robot_pose, robot_speed, path, path_pts_valid_);
-                prev_min_cost = std::numeric_limits<float>::max();
-                fail_flag = false;
+                min_cost = optimize();
+            }
+            if (!std::isfinite(min_cost)) {
+                reset();
+                throw std::runtime_error("MPPI found no feasible trajectory");
+            }
+            if (std::abs(prev_min_cost - min_cost) < 0.01f && min_cost < 100.0f) break;
+            prev_min_cost = min_cost;
+        }
+
+        if (settings_.use_sg_filter && settings_.time_steps >= 5) {
+            const auto unfiltered = control_sequence_;
+            savitskyGolayFilter(control_sequence_, control_history_, settings_);
+            applyControlSequenceConstraints();
+            rolloutNominal();
+            if (check_esdf && esdf_critic_->collides(nominal_trajectory_, dynamic_obstacles_)) {
+                control_sequence_ = unfiltered;
             }
         }
 
-        // 应用 Savitzky-Golay 滤波器平滑控制序列
-        if (settings_.use_sg_filter) {
-            savitskyGolayFilter(control_sequence_, control_history_, settings_);
+        rolloutNominal();
+        for (size_t j = 0; j < settings_.time_steps; ++j) {
+            control_sequence_.vx(j) = nominal_state_.cvx(0, j);
+            control_sequence_.vy(j) = nominal_state_.cvy(0, j);
+            control_sequence_.wz(j) = nominal_state_.cwz(0, j);
         }
-
-        Twist2D control = getControlFromSequence();
-
-        last_control_ = control;
-        last_speed_ = robot_speed;
-
+        const Twist2D control = getControlFromSequence();
         updateControlHistory();
 
-        if (settings_.shift_control_sequence) {
-            shiftControlSequence();
-        }
+        if (settings_.shift_control_sequence) shiftControlSequence();
         return control;
     }
 
@@ -152,24 +163,11 @@ public:
      */
     xt::xtensor<float, 2> getOptimizedTrajectory()
     {
-        std::vector<size_t> shape = {settings_.time_steps, 3};
-        xt::xtensor<float, 2> trajectory = xt::zeros<float>(shape);
-        float x = state_.pose.x;
-        float y = state_.pose.y;
-        float yaw = state_.pose.theta;
-        trajectory(0, 0) = x; trajectory(0, 1) = y; trajectory(0, 2) = yaw;
-
-        for (size_t j = 1; j < settings_.time_steps; ++j) {
-            float cos_yaw = std::cos(yaw);
-            float sin_yaw = std::sin(yaw);
-
-            float vx = control_sequence_.vx(j-1);
-            float vy = isHolonomic() ? control_sequence_.vy(j-1) : 0.0f;
-
-            x += (vx * cos_yaw - vy * sin_yaw) * settings_.model_dt;
-            y += (vx * sin_yaw + vy * cos_yaw) * settings_.model_dt;
-            yaw += control_sequence_.wz(j-1) * settings_.model_dt;
-            trajectory(j, 0) = x; trajectory(j, 1) = y; trajectory(j, 2) = yaw;
+        xt::xtensor<float, 2> trajectory = xt::zeros<float>({settings_.time_steps, 3u});
+        for (size_t j = 0; j < settings_.time_steps; ++j) {
+            trajectory(j, 0) = nominal_trajectory_.x(0, j);
+            trajectory(j, 1) = nominal_trajectory_.y(0, j);
+            trajectory(j, 2) = nominal_trajectory_.yaws(0, j);
         }
         return trajectory;
     }
@@ -188,6 +186,7 @@ private:
     {
         state_.pose = robot_pose;
         state_.speed = robot_speed;
+        goal_ = path.getGoal();
 
         // 找到机器人当前位置在路径上的最近点索引（用于同步裁剪 path_pts_valid）
         size_t closest_idx = 0;
@@ -224,24 +223,42 @@ private:
     /**
      * @brief 单次优化迭代：生成轨迹、评分、更新控制序列
      */
-    void optimize(bool& fail_flag)
+    float optimize()
     {
         generateNoisedTrajectories();
-        std::optional<size_t> furthest = findFurthestReachedPathPoint();
-
         CriticData data{state_, generated_trajectories_, path_, costs_,
-                        settings_.model_dt, false, motion_model_, furthest, &dynamic_obstacles_};
-
+                        settings_.model_dt, false, motion_model_, findFurthestReachedPathPoint(),
+                        &dynamic_obstacles_};
         data.path_pts_valid = path_pts_valid_;
-
+        data.collisions = &collisions_;
+        data.goal = &goal_;
         critic_manager_->evalTrajectoriesScores(data);
 
-        fail_flag = data.fail_flag;
+        const float invalid = std::numeric_limits<float>::infinity();
+        if (data.fail_flag) return invalid;
+        const bool check_esdf = esdf_critic_ && esdf_critic_->active();
+        for (size_t i = 0; i < settings_.batch_size; ++i) {
+            if (collisions_[i] || !std::isfinite(costs_(i)) ||
+                (!check_esdf && costs_(i) >= settings_.constraints.collision_cost_threshold)) {
+                costs_(i) = invalid;
+            }
+        }
 
-        updateControlSequence();
-
-        // 每次迭代后立即约束控制序列，保证下一轮迭代的起点合法
+        const size_t best = updateControlSequence();
+        if (best == settings_.batch_size) return invalid;
         applyControlSequenceConstraints();
+
+        if (check_esdf) {
+            rolloutNominal();
+            if (esdf_critic_->collides(nominal_trajectory_, dynamic_obstacles_)) {
+                for (size_t j = 0; j < settings_.time_steps; ++j) {
+                    control_sequence_.vx(j) = state_.cvx(best, j);
+                    control_sequence_.vy(j) = state_.cvy(best, j);
+                    control_sequence_.wz(j) = state_.cwz(best, j);
+                }
+            }
+        }
+        return costs_(best);
     }
 
     /**
@@ -328,50 +345,53 @@ private:
         return pruned_path;
     }
 
-    /**
-     * @brief 检查是否所有轨迹都发生碰撞
-     */
-    bool checkAllTrajectoriesCollide() const
-    {
-        const float collision_threshold = settings_.constraints.collision_cost_threshold;
-        for (size_t i = 0; i < costs_.shape(0); ++i) {
-            if (costs_(i) < collision_threshold) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * @brief 故障恢复机制
-     */
-    bool fallback(bool fail)
-    {
-        if (!fail) {
-            fallback_counter_ = 0;
-            return true;
-        }
-
-        fallback_counter_++;
-        if (fallback_counter_ > settings_.retry_attempt_limit) {
-            fallback_counter_ = 0;
-            reset();
-            return false;
-        }
-
-        reset();
-        return true;
-    }
-
-    /** @brief 生成带噪声的轨迹（采样） */
     void generateNoisedTrajectories()
     {
         noise_generator_.setNoisedControls(state_, control_sequence_);
+        noise_generator_.generateNextNoises();
+
+        if (esdf_critic_ && esdf_critic_->active()) {
+            for (size_t j = 0; j < settings_.time_steps; ++j) {
+                state_.cvx(0, j) = control_sequence_.vx(j);
+                state_.cvy(0, j) = control_sequence_.vy(j);
+                state_.cwz(0, j) = control_sequence_.wz(j);
+            }
+            if (esdf_critic_->samplingEnabled() && settings_.batch_size > 1) {
+                rolloutNominal();
+                const auto& stddev = settings_.sampling_std;
+                const size_t first_biased = (settings_.batch_size + 1) / 2;
+                for (size_t j = 0; j + 2 < settings_.time_steps; ++j) {
+                    // The current measured speed drives the first integration step.
+                    const auto direction = esdf_critic_->samplingDirection(
+                        nominal_trajectory_, j + 2, dynamic_obstacles_);
+                    for (size_t i = first_biased; i < settings_.batch_size; ++i) {
+                        state_.cvx(i, j) += stddev.vx * direction.vx;
+                        state_.cwz(i, j) += stddev.wz * direction.wz;
+                        if (isHolonomic()) state_.cvy(i, j) += stddev.vy * direction.vy;
+                    }
+                }
+            }
+        }
+
         applyControlConstraintsBatch(state_);
         motion_model_->applyConstraints(state_.cvx, state_.cvy, state_.cwz);
-        updateStateVelocities(state_);
-        integrateStateVelocities(generated_trajectories_, state_);
-        noise_generator_.generateNextNoises();
+        motion_model_->predict(state_);
+        integrateStateVelocities();
+    }
+
+    void rolloutNominal()
+    {
+        nominal_state_.pose = state_.pose;
+        nominal_state_.speed = state_.speed;
+        for (size_t j = 0; j < settings_.time_steps; ++j) {
+            nominal_state_.cvx(0, j) = control_sequence_.vx(j);
+            nominal_state_.cvy(0, j) = isHolonomic() ? control_sequence_.vy(j) : 0.0f;
+            nominal_state_.cwz(0, j) = control_sequence_.wz(j);
+        }
+        applyControlConstraintsBatch(nominal_state_);
+        motion_model_->applyConstraints(nominal_state_.cvx, nominal_state_.cvy, nominal_state_.cwz);
+        motion_model_->predict(nominal_state_);
+        integrateTrajectory(nominal_trajectory_, nominal_state_, 0);
     }
 
     /**
@@ -387,138 +407,106 @@ private:
         }
     }
 
-    /**
-     * @brief 更新状态中的速度序列（由运动模型预测，包含加速度约束）
-     */
-    void updateStateVelocities(State & state) const
+    void integrateTrajectory(Trajectories& trajectories, const State& state, size_t row) const
     {
-        motion_model_->predict(state);
+        const float dt = settings_.model_dt;
+        float x = state.pose.x;
+        float y = state.pose.y;
+        float yaw = state.pose.theta;
+        trajectories.x(row, 0) = x;
+        trajectories.y(row, 0) = y;
+        trajectories.yaws(row, 0) = yaw;
+        trajectories.times(row, 0) = 0.0f;
+        for (size_t j = 1; j < settings_.time_steps; ++j) {
+            yaw += state.wz(row, j - 1) * dt;
+            const float c = std::cos(yaw);
+            const float s = std::sin(yaw);
+            const float vx = state.vx(row, j - 1);
+            const float vy = isHolonomic() ? state.vy(row, j - 1) : 0.0f;
+            x += (vx * c - vy * s) * dt;
+            y += (vx * s + vy * c) * dt;
+            trajectories.x(row, j) = x;
+            trajectories.y(row, j) = y;
+            trajectories.yaws(row, j) = yaw;
+            trajectories.times(row, j) = j * dt;
+        }
     }
 
-    /**
-     * @brief 根据速度序列积分得到轨迹（多线程并行）
-     */
-    void integrateStateVelocities(Trajectories & trajectories, const State & state) const
+    void integrateStateVelocities()
     {
-        const float initial_yaw = state.pose.theta;
-        const float pose_x = state.pose.x;
-        const float pose_y = state.pose.y;
-        const float model_dt = settings_.model_dt;
-        const size_t time_steps = state.vx.shape(1);
-
-        std::vector<std::thread> threads;
-        unsigned int num_threads = settings_.thread_count;
-        unsigned int batch_per_thread = (settings_.batch_size + num_threads - 1) / num_threads;
-
-        auto worker = [&](unsigned int start, unsigned int end) {
-            std::vector<float> local_x(time_steps);
-            std::vector<float> local_y(time_steps);
-            std::vector<float> local_yaws(time_steps);
-
-            for (size_t i = start; i < end; ++i) {
-                float yaw = initial_yaw;
-                local_x[0] = pose_x;
-                local_y[0] = pose_y;
-                local_yaws[0] = yaw;
-
-                for (size_t j = 1; j < time_steps; ++j) {
-                    yaw += state.wz(i, j-1) * model_dt;
-                    float cos_yaw = std::cos(yaw);
-                    float sin_yaw = std::sin(yaw);
-
-                    float vx = state.vx(i, j-1);
-                    float vy = isHolonomic() ? state.vy(i, j-1) : 0.0f;
-
-                    local_x[j] = local_x[j-1] + (vx * cos_yaw - vy * sin_yaw) * model_dt;
-                    local_y[j] = local_y[j-1] + (vx * sin_yaw + vy * cos_yaw) * model_dt;
-                    local_yaws[j] = yaw;
-                }
-
-                trajectories.x(i, 0) = local_x[0];
-                trajectories.y(i, 0) = local_y[0];
-                trajectories.yaws(i, 0) = local_yaws[0];
-                trajectories.times(i, 0) = 0.0f;
-
-                for (size_t j = 1; j < time_steps; ++j) {
-                    trajectories.x(i, j) = local_x[j];
-                    trajectories.y(i, j) = local_y[j];
-                    trajectories.yaws(i, j) = local_yaws[j];
-                    trajectories.times(i, j) = j * model_dt;
-                }
-            }
+        const size_t batch_size = settings_.batch_size;
+        const size_t num_threads = std::min(settings_.thread_count, settings_.batch_size);
+        const size_t chunk = (batch_size + num_threads - 1) / num_threads;
+        const auto worker = [&](size_t start, size_t end) {
+            for (size_t i = start; i < end; ++i) integrateTrajectory(generated_trajectories_, state_, i);
         };
 
-        for (unsigned int t = 0; t < num_threads; ++t) {
-            unsigned int start = t * batch_per_thread;
-            unsigned int end = std::min(start + batch_per_thread, settings_.batch_size);
-            if (start < end)
-                threads.emplace_back(worker, start, end);
+        std::vector<std::thread> threads;
+        for (size_t start = chunk; start < batch_size; start += chunk) {
+            threads.emplace_back(worker, start, std::min(start + chunk, batch_size));
         }
-        for (auto & t : threads) t.join();
+        worker(0, chunk);
+        for (auto& thread : threads) thread.join();
     }
 
-    /**
-     * @brief 根据代价加权更新控制序列（支持自适应温度和均值归一化）
-     */
-    void updateControlSequence()
+    size_t updateControlSequence()
     {
-        // 添加控制成本项：惩罚偏离当前控制序列的噪声
-        auto bounded_noises_vx = state_.cvx - xt::view(control_sequence_.vx, xt::newaxis(), xt::all());
-        auto bounded_noises_wz = state_.cwz - xt::view(control_sequence_.wz, xt::newaxis(), xt::all());
+        const auto addControlCost = [&](const auto& samples, const auto& nominal, float stddev, size_t i) {
+            if (stddev <= 0.0f || settings_.gamma == 0.0f) return;
+            float cost = 0.0f;
+            for (size_t j = 0; j < settings_.time_steps; ++j) {
+                cost += nominal(j) * (samples(i, j) - nominal(j));
+            }
+            costs_(i) += settings_.gamma * cost / (stddev * stddev);
+        };
 
-        costs_ += settings_.gamma / (settings_.sampling_std.vx * settings_.sampling_std.vx) *
-                  xt::sum(xt::view(control_sequence_.vx, xt::newaxis(), xt::all()) * bounded_noises_vx, 1);
-        costs_ += settings_.gamma / (settings_.sampling_std.wz * settings_.sampling_std.wz) *
-                  xt::sum(xt::view(control_sequence_.wz, xt::newaxis(), xt::all()) * bounded_noises_wz, 1);
-
-        if (isHolonomic()) {
-            auto bounded_noises_vy = state_.cvy - xt::view(control_sequence_.vy, xt::newaxis(), xt::all());
-            costs_ += settings_.gamma / (settings_.sampling_std.vy * settings_.sampling_std.vy) *
-                      xt::sum(xt::view(control_sequence_.vy, xt::newaxis(), xt::all()) * bounded_noises_vy, 1);
+        size_t best = settings_.batch_size;
+        float min_cost = std::numeric_limits<float>::infinity();
+        float max_cost = -min_cost;
+        for (size_t i = 0; i < settings_.batch_size; ++i) {
+            if (!std::isfinite(costs_(i))) continue;
+            addControlCost(state_.cvx, control_sequence_.vx, settings_.sampling_std.vx, i);
+            addControlCost(state_.cwz, control_sequence_.wz, settings_.sampling_std.wz, i);
+            if (isHolonomic()) {
+                addControlCost(state_.cvy, control_sequence_.vy, settings_.sampling_std.vy, i);
+            }
+            if (!std::isfinite(costs_(i))) continue;
+            max_cost = std::max(max_cost, costs_(i));
+            if (costs_(i) < min_cost) {
+                min_cost = costs_(i);
+                best = i;
+            }
         }
+        if (best == settings_.batch_size) return best;
 
-        // 计算softmax权重
-        float min_cost = xt::amin(costs_)(0);
-        float max_cost = xt::amax(costs_)(0);
-        float T = settings_.temperature;
-
-        // 自适应温度
+        float temperature = settings_.temperature;
         if (settings_.adaptive_temperature) {
-            float cost_range = max_cost - min_cost;
-            if (cost_range > EPSILON) {
-                float adaptive_factor = std::log(cost_range + 1.0f) / 5.0f;
-                T = clamp(settings_.temperature * (1.0f + adaptive_factor),
-                         settings_.adaptive_temperature_min,
-                         settings_.adaptive_temperature_max);
-            }
+            const float factor = std::log1p(max_cost - min_cost) / 5.0f;
+            temperature = clamp(temperature * (1.0f + factor),
+                                settings_.adaptive_temperature_min, settings_.adaptive_temperature_max);
         }
-        T = std::max(T, 1e-3f);
+        temperature = std::max(temperature, 1e-3f);
 
-        xt::xtensor<float, 1> weights;
-
-        if (settings_.use_mean_normalization) {
-            float mean_cost = xt::mean(costs_)(0);
-            weights = xt::exp(-(costs_ - mean_cost) / T);
-        } else {
-            weights = xt::exp(-(costs_ - min_cost) / T);
+        // Subtracting a common offset leaves the normalized weights unchanged.
+        std::vector<float> weights(settings_.batch_size, 0.0f);
+        float sum_weights = 0.0f;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            if (std::isfinite(costs_(i))) weights[i] = std::exp((min_cost - costs_(i)) / temperature);
+            sum_weights += weights[i];
         }
-
-        float sum_weights = xt::sum(weights)(0);
-
-        if (sum_weights < EPSILON) sum_weights = 1.0f;
-        weights /= sum_weights;
-
         for (size_t j = 0; j < settings_.time_steps; ++j) {
-            float sum_vx = 0.0f, sum_wz = 0.0f, sum_vy = 0.0f;
+            float vx = 0.0f, vy = 0.0f, wz = 0.0f;
             for (size_t i = 0; i < settings_.batch_size; ++i) {
-                sum_vx += weights(i) * state_.cvx(i, j);
-                sum_wz += weights(i) * state_.cwz(i, j);
-                if (isHolonomic()) sum_vy += weights(i) * state_.cvy(i, j);
+                if (weights[i] == 0.0f) continue;
+                vx += weights[i] * state_.cvx(i, j);
+                if (isHolonomic()) vy += weights[i] * state_.cvy(i, j);
+                wz += weights[i] * state_.cwz(i, j);
             }
-            control_sequence_.vx(j) = sum_vx;
-            control_sequence_.wz(j) = sum_wz;
-            if (isHolonomic()) control_sequence_.vy(j) = sum_vy;
+            control_sequence_.vx(j) = vx / sum_weights;
+            control_sequence_.vy(j) = vy / sum_weights;
+            control_sequence_.wz(j) = wz / sum_weights;
         }
+        return best;
     }
 
     /** @brief 对控制序列施加边界约束 */
@@ -650,10 +638,12 @@ private:
     Path path_;
     xt::xtensor<float, 1> costs_;
     NoiseGenerator noise_generator_;
-    Twist2D last_control_;
-    Twist2D last_speed_;
+    const EsdfCritic* esdf_critic_ = nullptr;
+    State nominal_state_;
+    Trajectories nominal_trajectory_;
+    Pose2D goal_;
+    std::vector<bool> collisions_;
     std::vector<ObstaclePrediction> dynamic_obstacles_;
-    size_t fallback_counter_ = 0;
 
     std::array<Control, 4> control_history_;
 

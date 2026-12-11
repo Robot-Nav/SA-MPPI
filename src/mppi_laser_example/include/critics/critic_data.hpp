@@ -37,6 +37,8 @@ struct CriticData
     const std::vector<ObstaclePrediction> * dynamic_obstacles = nullptr; ///< 动态障碍物列表
     const std::vector<Point2D> * obstacles = nullptr; ///< 静态障碍物点云（用于路径有效性检查）
     const std::vector<bool> * path_pts_valid = nullptr; ///< 路径点有效性标志（true=有效，false=被阻挡）
+    std::vector<bool>* collisions = nullptr;
+    const Pose2D* goal = nullptr;
 };
 
 } // namespace mppi

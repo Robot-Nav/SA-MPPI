@@ -471,118 +471,28 @@ mppi_ros1_node:
   ackermann_min_turning_radius: 0.3
 
 
-  # 
-  # 十五、RC-ESDF 形状感知避障代价参数
-  # 
-
-  # 基于 RC-ESDF (Robo-Centric ESDF) 的任意形状机器人精确碰撞检测
-  # 核心思想：在机器人本体坐标系预计算 SDF，在线 O(1) 查询障碍物与机器人轮廓的精确距离
-  # 与传统圆形模型相比，支持任意多边形 footprint，显著提升狭窄空间通过性
-
-  # use_esdf_critic: 是否启用 ESDF 批评项
-  #   - false: 禁用（默认），使用传统 ObstaclesCritic
-  #   - true: 启用，使用 RC-ESDF 进行形状感知避障
-  #   - 启用后建议将 consider_footprint 设为 false，避免重复计算
-  #   - 启用后可适当降低 obstacle_repulsion_weight，避免过度保守
+  # RC-ESDF
   use_esdf_critic: true
-
-  # esdf_weight: ESDF 代价值权重
-  #   - 控制软惩罚区内的排斥力强度
-  #   - 值越大，机器人越倾向于远离障碍物轮廓
   esdf_weight: 5.0
-
-  # esdf_collision_cost: 碰撞代价
-  #   - 当障碍物进入机器人轮廓内部时的惩罚值
-  #   - 应设为很大的数以强烈抑制碰撞轨迹
   esdf_collision_cost: 100000.0
-
-  # esdf_d_hard: 硬碰撞距离阈值（米）
-  #   - dist < d_hard 视为硬碰撞，赋予 collision_cost
-  #   - 设为 0.0 表示障碍物触及/进入轮廓即碰撞
-  #   - 设为负值（如 -0.05）允许轻微穿透，增加通过性但降低安全性
-  esdf_d_hard: 0.0
-
-  # esdf_d_margin: 软惩罚边界距离（米）
-  #   - d_hard ≤ dist < d_margin 为软惩罚区
-  #   - dist ≥ d_margin 为安全区，无代价
-  #   - 值越大，机器人离障碍物越远才开始减速
-  esdf_d_margin: 0.5
-
-  # esdf_cost_scaling: 代价缩放因子
-  #   - 控制软惩罚区内代价的指数衰减速度
-  #   - 值越大，惩罚随距离衰减越快
+  esdf_d_hard: 0.0     # 净距不大于此值时判定碰撞
+  esdf_d_margin: 0.5   # 风险区外边界（米）
   esdf_cost_scaling: 5.0
+  esdf_near_goal_distance: 0.5  # 只关闭软代价
 
-  # esdf_near_goal_distance: 接近目标时关闭ESDF代价的距离阈值（米）
-  #   - 便于机器人最终收敛到目标点
-  esdf_near_goal_distance: 0.5
+  esdf_check_step: 2    # 软代价的采样间隔，硬碰撞逐点检查
+  esdf_grad_weight: 0.5 # [0, 1]，以各控制量的采样标准差为偏置尺度
+  esdf_voxel_size: 0.1  # 索引栅格的最小边长（米），保留所有激光点
+  esdf_obstacle_range: 5.0
+  esdf_prefilter_threshold: 2.0 # 与 obstacle_range 一起决定索引尺寸
+  esdf_robot_radius: 0.25      # 预筛选半径的下限
 
-  # esdf_width: ESDF 地图物理宽度（米）
-  #   - 需覆盖机器人轮廓的最大范围
-  #   - 对于大尺寸机器人需相应增大
+  # 地图尺寸和分辨率用于可视化。
   esdf_width: 10.0
-
-  # esdf_height: ESDF 地图物理高度（米）
-  #   - 需覆盖机器人轮廓的最大范围
   esdf_height: 10.0
-
-  # esdf_resolution: ESDF 地图分辨率（米/像素）
-  #   - 值越小精度越高，但内存和生成时间增加
-  #   - 建议范围: 0.02-0.1
   esdf_resolution: 0.05
 
-  # esdf_obstacle_range: 障碍物考虑范围（米）
-  #   - 只检查距轨迹点此范围内的障碍物
-  #   - 值越大越安全但计算量增加
-  #   - 应 ≥ esdf_width/2 以确保覆盖
-  esdf_obstacle_range: 5.0
-
-  # esdf_check_step: 轨迹检查步长
-  #   - 每隔多少个轨迹点检查一次
-  #   - 1: 每个点都检查（最精确但最慢）
-  #   - 2: 每隔一个点检查（推荐，平衡精度与速度）
-  #   - 3: 每隔两个点检查（更快但可能漏检）
-  esdf_check_step: 2
-
-  # esdf_voxel_size: 障碍物体素降采样尺寸（米）
-  #   - 将障碍物点云按体素栅格降采样，减少查询数量
-  #   - 0.0: 不降采样
-  #   - 0.1: 10cm 体素（推荐）
-  #   - 0.2: 20cm 体素（更快但更粗糙）
-  esdf_voxel_size: 0.1
-
-  # esdf_grad_weight: 梯度引导权重 [0, 1]
-  #   - ESDF解析梯度的核心价值：利用梯度方向判断机器人是在靠近还是远离障碍物
-  #   -   grad 指向距离增加的方向（安全方向）
-  #   -   -grad 指向距离减小的方向（危险方向）
-  #   - 速度·grad > 0 → 远离碰撞，降低惩罚
-  #   - 速度·grad < 0 → 靠近碰撞，加重惩罚
-  #   - 0.0: 不使用梯度信息，退化为纯距离惩罚
-  #   - 0.5: 推荐值，平衡梯度引导与距离惩罚
-  #   - 1.0: 最大梯度引导（极端情况：远离时惩罚接近0，靠近时翻倍）
-  esdf_grad_weight: 0.5
-
-  # esdf_robot_radius: ESDF 查询越界时的圆形回退半径（米）
-  #   - 当障碍物超出 ESDF 地图边界时，回退到圆形距离估计
-  #   - 应设为机器人内切圆半径（轮廓内最大内切圆）
-  #   - 此值也用于 BFS 预过滤栅格的范围扩展
-  esdf_robot_radius: 0.25
-
-  # esdf_prefilter_threshold: BFS 预过滤距离阈值（米）
-  #   - 内置 BFS 栅格预过滤器：先快速判断轨迹点附近是否有障碍物
-  #   - 栅格距离 > 此阈值的轨迹点直接跳过，不进行 ESDF 查询
-  #   - 值越大，ESDF 精查覆盖范围越广，但计算量越大
-  #   - 建议设为 esdf_d_margin + esdf_robot_radius + 0.5 的余量
-  esdf_prefilter_threshold: 2.0
-
-  # esdf_footprint: 机器人多边形轮廓顶点（Body Frame）
-  #   - 格式: [x1, y1, x2, y2, ...]
-  #   - 按顺序连接，形成闭合多边形
-  #   - 相对于机器人中心定义，x 正方向为前进方向
-  #   - 示例：0.6m×0.45m 矩形小车
+  # 车体坐标系中的多边形顶点，x 轴指向前方。
   esdf_footprint: [0.30, 0.225, 0.30, -0.225, -0.30, -0.225, -0.30, 0.225]
-  #   - 示例：非对称 L 形机器人
-  #esdf_footprint: [0.5, 0.2, 0.5, -0.2, -0.3, -0.2, -0.3, 0.0, -0.1, 0.0, -0.1, 0.2]
 
-
-
+  scan_timeout: 0.5 # 激光数据超时停车（秒）

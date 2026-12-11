@@ -52,7 +52,7 @@
 ### 1.1 核心定位
 
 - **框架无关**：不依赖 ROS2/Nav2 生命周期节点、Costmap2D、pluginlib 等基础设施，可嵌入任意 C++ 项目
-- **激光雷达适配**：直接使用激光点云作为障碍物输入，通过自建BFS局部栅格距离场实现快速距离查询，无需依赖全局代价地图。局部距离场替代了原 Nav2-MPPI 的代价地图（costmap），将障碍物检测从依赖全局图层的集中式架构解耦为机器人自身的感知闭环。在此基础上该距离场模块可进一步结合 RC-ESDF（Robot-Centric Euclidean Signed Distance Field）进行拓展——RC-ESDF 以机器人本体为中心离线预计算符号距离场，支持任意多边形 footprint 的精确距离查询与碰撞判定；在与 MPPI 结合时，可构建碰撞区、风险区和安全区的分区碰撞检测机制，并在风险区利用其解析梯度对采样轨迹进行偏置，引导轨迹向安全区域扩展，在狭窄空间通过性和非圆形机器人避障方面具有显著优势，详情可参考 [SA-MPPI：基于 RC-ESDF 的任意形状机器人实时轨迹优化](https://blog.csdn.net/qq_56908984/article/details/160439414)
+- **激光雷达适配**：将激光点变换到路径坐标系，再按每个预测位姿变换到机器人本体坐标系。RC-ESDF 计算点到多边形轮廓的精确符号距离，静态障碍和动态障碍预测共用这套查询。
 - **轻量部署**：仅依赖 xtensor 数值库，编译简单，适合嵌入式和实时场景
 - **功能完整**：保留了 Nav2 MPPI 的核心算法逻辑，并增加了多项实用增强
 
@@ -735,7 +735,7 @@ cd ../..
 cd ~/MPPI_ws_ros1sim
 
 # 2. 编译
-catkin_make
+catkin_make -DCMAKE_BUILD_TYPE=Release
 
 # 3. source 工作空间
 source devel/setup.bash
@@ -746,6 +746,7 @@ source devel/setup.bash
 ROS1 依赖通过 package.xml 声明：
 
 - roscpp, rospy, nav\_msgs, geometry\_msgs, std\_msgs, sensor\_msgs, tf
+- Eigen3（`libeigen3-dev`）
 
 ***
 
@@ -755,12 +756,11 @@ ROS1 依赖通过 package.xml 声明：
 
 ```bash
 # 终端1：启动 MPPI 控制器
-rosrun mppi_laser_example mppi_laser_example_node _params_file:=src/mppi_laser_example/config/mppi_params.yaml
-
-# 或使用 rosparam 加载参数后启动
-rosparam load src/mppi_laser_example/config/mppi_params.yaml /mppi_ros1_node
+rosparam load src/mppi_laser_example/config/mppi_params.yaml
 rosrun mppi_laser_example mppi_laser_example_node
 ```
+
+将 `esdf_footprint` 设为车体坐标系下按边界顺序排列的顶点。距离用于软代价和碰撞判定，`esdf_grad_weight` 控制风险区内约一半样本的偏置幅度，设为 0 可关闭偏置。ROS 节点使用 TF 将里程计与激光统一到路径坐标系，激光超时会停车。
 
 ### 7.2 发布全局路径
 
@@ -787,13 +787,13 @@ rviz -d src/mppi_laser_example/config/mppi_test.rviz
 
 ```bash
 # 1. 编译
-cd ~/MPPI_ws_ros1sim && catkin_make && source devel/setup.bash
+cd ~/MPPI_ws_ros1sim && catkin_make -DCMAKE_BUILD_TYPE=Release && source devel/setup.bash
 
 # 2. 启动仿真环境（根据你的机器人仿真配置）
 roslaunch your_robot_sim launch_file.launch
 
 # 3. 加载 MPPI 参数
-rosparam load src/mppi_laser_example/config/mppi_params.yaml /mppi_ros1_node
+rosparam load src/mppi_laser_example/config/mppi_params.yaml
 
 # 4. 启动 MPPI 控制器
 rosrun mppi_laser_example mppi_laser_example_node
@@ -811,7 +811,7 @@ source devel/setup.bash
 # 步骤1：加载YAML到参数服务器
 rosparam load $(rospack find mppi_laser_example)/config/mppi_params.yaml
 # 步骤2：启动节点（节点会自动读取参数）
-rosrun mppi_laser_example mppi_ros1_node
+rosrun mppi_laser_example mppi_laser_example_node
 
 2、发布路径
 rosrun mppi_laser_example mppi_path_publisher_fz.py _path_type:=three_side_rectangle _path_points:=300

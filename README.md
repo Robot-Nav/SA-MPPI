@@ -52,14 +52,14 @@ A decoupled implementation of the MPPI (Model Predictive Path Integral) controll
 ### 1.1 Core Positioning
 
 - **Framework Agnostic**: No dependency on ROS2/Nav2 lifecycle nodes, Costmap2D, pluginlib, or other infrastructure — embeddable into any C++ project
-- **LIDAR Native**: Directly uses laser point clouds as obstacle input, building a local BFS grid distance field for fast distance queries without relying on global costmaps. The local distance field replaces Nav2-MPPI's costmap dependency, decoupling obstacle detection from centralized global layers to a robot-centric perception loop. This distance field module can further integrate RC-ESDF (Robot-Centric Euclidean Signed Distance Field), which precomputes signed distance fields offline centered on the robot, supporting precise distance queries and zoned collision detection for arbitrary polygon footprints. In the risk zone, its analytical gradient can be used to bias MPPI sampling and guide candidate trajectories toward safer regions. It offers significant advantages in narrow-space navigation and non-circular robot obstacle avoidance. See [SA-MPPI: Real-time Trajectory Optimization for Arbitrarily Shaped Robots Based on RC-ESDF](https://blog.csdn.net/qq_56908984/article/details/160439414) for details.
+- **LIDAR Native**: Laser returns are transformed into the path frame, then into the body frame at each predicted pose. RC-ESDF provides exact signed distances to the polygon footprint for static returns and dynamic obstacle predictions.
 - **Lightweight Deployment**: Depends only on xtensor, simple compilation, suitable for embedded and real-time scenarios
 - **Feature Complete**: Retains the core algorithm logic of Nav2 MPPI with several practical enhancements
 
 ### 1.2 Core Capabilities
 
 - **Real-time Trajectory Optimization**: Optimizes control sequences at 20Hz (50ms control period)
-- **LIDAR Obstacle Avoidance**: Efficient collision detection using BFS-based local grid distance field
+- **LIDAR Obstacle Avoidance**: Polygon collision checks with RC-ESDF
 - **Multi-threaded Sampling**: Configurable thread pool for parallel trajectory generation
 - **Dynamic Obstacle Support**: Predictive collision avoidance for moving obstacles, extensible
 - **Blocking Detection**: Prevents spinning-in-place behavior when blocked by obstacles
@@ -736,7 +736,7 @@ All three libraries are header-only — simply reference via `include_directorie
 cd ~/MPPI_ws_ros1sim
 
 # 2. Build
-catkin_make
+catkin_make -DCMAKE_BUILD_TYPE=Release
 
 # 3. Source workspace
 source devel/setup.bash
@@ -747,6 +747,7 @@ source devel/setup.bash
 ROS1 dependencies declared via package.xml:
 
 - roscpp, rospy, nav_msgs, geometry_msgs, std_msgs, sensor_msgs, tf
+- Eigen3 (`libeigen3-dev`)
 
 ***
 
@@ -756,12 +757,11 @@ ROS1 dependencies declared via package.xml:
 
 ```bash
 # Terminal 1: Start MPPI controller
-rosrun mppi_laser_example mppi_laser_example_node _params_file:=src/mppi_laser_example/config/mppi_params.yaml
-
-# Or load parameters via rosparam then start
-rosparam load src/mppi_laser_example/config/mppi_params.yaml /mppi_ros1_node
+rosparam load src/mppi_laser_example/config/mppi_params.yaml
 rosrun mppi_laser_example mppi_laser_example_node
 ```
+
+Set `esdf_footprint` to the ordered polygon vertices in the body frame. Clearance determines the soft cost and collision checks. `esdf_grad_weight` shifts about half the samples in the risk zone and can be set to zero. The ROS node uses TF to transform odometry and scans to the path frame and stops when scan data expires.
 
 ### 7.2 Publish Global Path
 
@@ -788,13 +788,13 @@ rviz -d src/mppi_laser_example/config/mppi_test.rviz
 
 ```bash
 # 1. Build
-cd ~/MPPI_ws_ros1sim && catkin_make && source devel/setup.bash
+cd ~/MPPI_ws_ros1sim && catkin_make -DCMAKE_BUILD_TYPE=Release && source devel/setup.bash
 
 # 2. Start simulation environment (configure according to your robot simulation)
 roslaunch your_robot_sim launch_file.launch
 
 # 3. Load MPPI parameters
-rosparam load src/mppi_laser_example/config/mppi_params.yaml /mppi_ros1_node
+rosparam load src/mppi_laser_example/config/mppi_params.yaml
 
 # 4. Start MPPI controller
 rosrun mppi_laser_example mppi_laser_example_node
@@ -812,7 +812,7 @@ source devel/setup.bash
 # Step 1: Load YAML to parameter server
 rosparam load $(rospack find mppi_laser_example)/config/mppi_params.yaml
 # Step 2: Start node (node will automatically read parameters)
-rosrun mppi_laser_example mppi_ros1_node
+rosrun mppi_laser_example mppi_laser_example_node
 
 # 2. Publish path
 rosrun mppi_laser_example mppi_path_publisher_fz.py _path_type:=three_side_rectangle _path_points:=300

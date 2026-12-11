@@ -77,13 +77,14 @@ public:
         size_t idx = std::min(start_idx, path_size);
 
         if (data.path_pts_valid && data.path_pts_valid->size() > idx) {
-            while (idx < path_size - 1 && !(*data.path_pts_valid)[idx]) {
+            while (idx < path_size && idx < data.path_pts_valid->size() &&
+                   !(*data.path_pts_valid)[idx]) {
                 idx++;
             }
         }
         else if (data.obstacles && !data.obstacles->empty()) {
             const float check_radius = 0.15f;
-            while (idx < path_size - 1) {
+            while (idx < path_size) {
                 float px = data.path.x(idx);
                 float py = data.path.y(idx);
                 bool blocked = false;

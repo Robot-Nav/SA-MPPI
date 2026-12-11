@@ -5,7 +5,9 @@
 #ifndef MPPI_MOTION_MODELS_HPP_
 #define MPPI_MOTION_MODELS_HPP_
 
+#include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <xtensor/xtensor.hpp>
 #include <xtensor/xview.hpp>
 
@@ -136,7 +138,12 @@ public:
      * @param min_turning_r 最小转弯半径
      */
     explicit AckermannMotionModel(float min_turning_r = 0.2f)
-        : min_turning_r_(min_turning_r) {}
+        : min_turning_r_(min_turning_r)
+    {
+        if (!std::isfinite(min_turning_r_) || min_turning_r_ <= 0.0f) {
+            throw std::invalid_argument("Ackermann minimum turning radius must be positive");
+        }
+    }
 
     bool isHolonomic() const override { return false; }
 
@@ -149,14 +156,8 @@ public:
     {
         for (size_t i = 0; i < cvx.shape(0); ++i) {
             for (size_t j = 0; j < cvx.shape(1); ++j) {
-                float vx_val = cvx(i, j);
-                float wz_val = cwz(i, j);
-                if (std::abs(vx_val) > EPSILON && std::abs(wz_val) > EPSILON) {
-                    float radius = std::abs(vx_val / wz_val);
-                    if (radius < min_turning_r_) {
-                        cwz(i, j) = (wz_val > 0 ? 1.0f : -1.0f) * std::abs(vx_val) / min_turning_r_;
-                    }
-                }
+                const float max_wz = std::abs(cvx(i, j)) / min_turning_r_;
+                cwz(i, j) = std::clamp(cwz(i, j), -max_wz, max_wz);
             }
         }
     }

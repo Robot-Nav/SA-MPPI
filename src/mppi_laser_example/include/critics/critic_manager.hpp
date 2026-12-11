@@ -34,6 +34,7 @@ public:
     void evalTrajectoriesScores(CriticData & data) const
     {
         for (size_t i = 0; i < data.costs.shape(0); ++i) data.costs(i) = 0.0f;
+        if (data.collisions) data.collisions->assign(data.costs.shape(0), false);
         data.fail_flag = false;
 
         for (const auto & critic : critics_) {

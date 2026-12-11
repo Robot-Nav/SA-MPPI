@@ -1,32 +1,16 @@
-// ============================================================================
-// 文件：esdf_critic.hpp
-// 功能：基于 RC-ESDF (Robo-Centric ESDF) 的形状感知避障代价函数
-//       支持任意多边形 footprint 的精确碰撞检测，解析梯度引导代价调制
-//
-// 初始化机制：
-//   采用延迟构建模式 (Lazy Build)，ESDF 地图在所有前置条件满足后自动生成：
-//   - initialize()    → 标记初始化请求，若前置条件已满足则立即构建
-//   - setFootprint()  → 设置轮廓后，若已请求初始化且参数已就绪则自动构建
-//   - setParams()     → 设置参数后，若已请求初始化且轮廓已就绪则自动构建
-//   无论三者的调用顺序如何，ESDF 都会在条件齐备时自动生成，无需手动二次调用。
-// ============================================================================
 #ifndef MPPI_CRITICS_ESDF_CRITIC_HPP_
 #define MPPI_CRITICS_ESDF_CRITIC_HPP_
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
-#include <algorithm>
-#include <vector>
-#include <queue>
 #include <unordered_map>
-
-#include <xtensor/xtensor.hpp>
-#include <Eigen/Core>
+#include <vector>
 
 #include "rc_esdf.h"
 #include "critics/critic_function.hpp"
 #include "critics/critic_data.hpp"
-#include "models/types.hpp"
 
 namespace mppi
 {
@@ -34,11 +18,7 @@ namespace mppi
 class EsdfCritic : public CriticFunction
 {
 public:
-    void initialize() override
-    {
-        init_requested_ = true;
-        tryBuildEsdf();
-    }
+    void initialize() override {}
 
     void setParams(float weight, float collision_cost,
                    float d_hard, float d_margin, float cost_scaling,
@@ -49,336 +29,224 @@ public:
                    float robot_radius = 0.25f,
                    float prefilter_threshold = 2.0f)
     {
-        weight_ = weight;
-        collision_cost_ = collision_cost;
-        d_hard_ = d_hard;
-        d_margin_ = d_margin;
-        cost_scaling_ = cost_scaling;
-        near_goal_distance_ = near_goal_distance;
-        esdf_width_ = esdf_width;
-        esdf_height_ = esdf_height;
-        esdf_resolution_ = esdf_resolution;
-        obstacle_range_ = obstacle_range;
+        weight_ = std::max(0.0f, weight);
+        collision_cost_ = std::max(0.0f, collision_cost);
+        d_hard_ = std::isfinite(d_hard) ? d_hard : 0.0f;
+        d_margin_ = std::isfinite(d_margin) ? std::max(d_hard_, d_margin) : d_hard_;
+        cost_scaling_ = std::max(0.0f, cost_scaling);
+        near_goal_distance_ = std::max(0.0f, near_goal_distance);
         check_step_ = std::max(1, check_step);
-        grad_weight_ = grad_weight;
-        robot_radius_ = robot_radius;
-        prefilter_threshold_ = prefilter_threshold;
-        params_set_ = true;
-        tryBuildEsdf();
+        grad_weight_ = std::isfinite(grad_weight) ? std::clamp(grad_weight, 0.0f, 1.0f) : 0.0f;
+        robot_radius_ = std::isfinite(robot_radius) ? std::max(0.0f, robot_radius) : 0.0f;
+        preferred_cell_size_ = std::max(0.0f, std::min(obstacle_range, prefilter_threshold));
+        esdf_map_.initialize(esdf_width, esdf_height, esdf_resolution);
+        updateIndex();
     }
 
     void setFootprint(const std::vector<Point2D>& footprint)
     {
-        footprint_eigen_.clear();
-        footprint_eigen_.reserve(footprint.size());
+        std::vector<Eigen::Vector2d> polygon;
+        polygon.reserve(footprint.size());
+        footprint_radius_ = 0.0;
         for (const auto& pt : footprint) {
-            footprint_eigen_.emplace_back(pt.x, pt.y);
+            polygon.emplace_back(pt.x, pt.y);
+            footprint_radius_ = std::max(footprint_radius_, std::hypot(double(pt.x), double(pt.y)));
         }
-
-        // 计算外接圆半径（回退用）
-        fallback_radius_ = 0.0;
-        for (const auto& pt : footprint) {
-            float r = std::hypot(pt.x, pt.y);
-            if (r > fallback_radius_) fallback_radius_ = r;
-        }
-
-        tryBuildEsdf();
+        esdf_map_.generateFromPolygon(polygon);
+        updateIndex();
     }
 
     void setObstacles(const std::vector<Point2D>& obstacles)
     {
-        if (voxel_size_ <= 0.0f) {
-            obstacles_ = obstacles;
-            return;
-        }
-
-        obstacles_.clear();
-        voxel_set_.clear();
-
-        for (const auto& pt : obstacles) {
-            int vx = static_cast<int>(std::floor(pt.x / voxel_size_));
-            int vy = static_cast<int>(std::floor(pt.y / voxel_size_));
-            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(vx)) << 32)
-                         | static_cast<uint64_t>(static_cast<uint32_t>(vy));
-
-            auto it = voxel_set_.find(key);
-            if (it == voxel_set_.end()) {
-                voxel_set_[key] = obstacles_.size();
-                obstacles_.push_back(pt);
-            }
-        }
+        obstacles_ = obstacles;
+        updateIndex();
     }
 
-    void score(CriticData & data) override
+    bool isEsdfInitialized() const { return esdf_map_.ready(); }
+    bool active() const { return enabled_ && isEsdfInitialized(); }
+    bool samplingEnabled() const { return active() && grad_weight_ > 0.0f; }
+
+    void setVoxelSize(float size)
     {
-        if (!enabled_ || !esdf_initialized_) return;
-        if (obstacles_.empty() && (!data.dynamic_obstacles || data.dynamic_obstacles->empty())) return;
-
-        buildPreFilterGrid(data.state.pose.x, data.state.pose.y);
-
-        const size_t batch_size = data.trajectories.x.shape(0);
-        const size_t traj_len = data.trajectories.x.shape(1);
-
-        Pose2D goal = data.path.getGoal();
-        float dist_to_goal = std::hypot(data.state.pose.x - goal.x, data.state.pose.y - goal.y);
-        if (dist_to_goal < near_goal_distance_) return;
-
-        int collision_count = 0;
-
-        for (size_t i = 0; i < batch_size; ++i)
-        {
-            float traj_cost = 0.0f;
-            bool trajectory_collide = false;
-
-            for (size_t j = 0; j < traj_len; j += static_cast<size_t>(check_step_))
-            {
-                float px = data.trajectories.x(i, j);
-                float py = data.trajectories.y(i, j);
-                float ptheta = data.trajectories.yaws(i, j);
-
-                float grid_dist = getPreFilterDistance(px, py);
-                if (grid_dist > prefilter_threshold_ + robot_radius_) continue;
-
-                float cos_theta = std::cos(ptheta);
-                float sin_theta = std::sin(ptheta);
-
-                double min_dist = std::numeric_limits<double>::max();
-                Eigen::Vector2d worst_grad = Eigen::Vector2d::Zero();
-
-                for (const auto& obs : obstacles_)
-                {
-                    float dx = obs.x - px;
-                    float dy = obs.y - py;
-
-                    if (dx * dx + dy * dy > obstacle_range_sq_) continue;
-
-                    double body_x = dx * cos_theta + dy * sin_theta;
-                    double body_y = -dx * sin_theta + dy * cos_theta;
-
-                    double dist;
-                    Eigen::Vector2d grad;
-                    if (esdf_map_.query(Eigen::Vector2d(body_x, body_y), dist, grad)) {
-                        // ESDF query succeeded — use precise distance + gradient
-                    } else {
-                        // 回退到外接圆半径（而非内切圆），保守估计碰撞风险
-                        dist = std::hypot(body_x, body_y) - fallback_radius_;
-                        grad.setZero();
-                    }
-
-                    if (dist < min_dist)
-                    {
-                        min_dist = dist;
-                        worst_grad = grad;
-                    }
-
-                    if (dist < d_hard_)
-                    {
-                        trajectory_collide = true;
-                        break;
-                    }
-                }
-
-                if (!trajectory_collide && data.dynamic_obstacles && !data.dynamic_obstacles->empty())
-                {
-                    float pt = data.trajectories.times(i, j);
-                    for (const auto& dyn_obs : *data.dynamic_obstacles)
-                    {
-                        Point2D pred = dyn_obs.positionAt(pt);
-                        float dx = pred.x - px;
-                        float dy = pred.y - py;
-                        if (dx * dx + dy * dy > obstacle_range_sq_) continue;
-
-                        double body_x = dx * cos_theta + dy * sin_theta;
-                        double body_y = -dx * sin_theta + dy * cos_theta;
-
-                        double dist;
-                        Eigen::Vector2d grad;
-                        if (esdf_map_.query(Eigen::Vector2d(body_x, body_y), dist, grad)) {
-                            dist -= dyn_obs.radius;
-                        } else {
-                            dist = std::hypot(body_x, body_y) - fallback_radius_ - dyn_obs.radius;
-                            grad.setZero();
-                        }
-
-                        if (dist < min_dist)
-                        {
-                            min_dist = dist;
-                            worst_grad = grad;
-                        }
-
-                        if (dist < d_hard_)
-                        {
-                            trajectory_collide = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (trajectory_collide) break;
-
-                if (min_dist < d_margin_ && min_dist >= d_hard_)
-                {
-                    double d = min_dist - d_hard_;
-                    double penalty = weight_ * std::exp(-cost_scaling_ * d);
-
-                    float vx_body = data.state.vx(i, j);
-                    float vy_body = data.state.vy(i, j);
-                    double vel_norm = std::hypot(vx_body, vy_body);
-
-                    double grad_norm = worst_grad.norm();
-                    if (vel_norm > 1e-6 && grad_norm > 1e-6)
-                    {
-                        // 梯度指向"障碍物远离机器人轮廓"的方向（ESDF距离增大的方向）
-                        // 机器人速度 vx_body/vy_body 是机器人大身运动，取反方向才是
-                        // 障碍物在Body Frame中的视在运动方向
-                        //   dim-  如果机器人向前(vx>0)，障碍物在Body Frame中向后(-dx)
-                        //         即障碍物向机器人轮廓靠近 → ESDF距离减小 → 更危险
-                        //   curve  所以alignment = -(v_body · grad)：
-                        //   dim-  值>0 表示机器人运动方向与逃逸方向一致→远离碰撞
-                        //   curve       值<0 表示机器人向障碍物方向运动→靠近碰撞
-                        double alignment = -(vx_body * worst_grad.x() + vy_body * worst_grad.y())
-                                          / (vel_norm * grad_norm);
-                        alignment = std::clamp(alignment, -1.0, 1.0);
-
-                        double modulation = 1.0 - grad_weight_ * alignment;
-                        if (modulation < 0.1) modulation = 0.1;
-                        penalty *= modulation;
-                    }
-
-                    traj_cost += static_cast<float>(penalty);
-                }
-            }
-
-            if (trajectory_collide)
-            {
-                traj_cost = collision_cost_;
-                collision_count++;
-            }
-
-            data.costs(i) += traj_cost;
-        }
-
-        if (collision_count == static_cast<int>(batch_size))
-        {
-            data.fail_flag = true;
-        }
+        voxel_size_ = std::isfinite(size) ? std::max(0.0f, size) : 0.0f;
+        updateIndex();
     }
 
-    bool isEsdfInitialized() const { return esdf_initialized_; }
+    void setRobotRadius(float radius)
+    {
+        robot_radius_ = std::isfinite(radius) ? std::max(0.0f, radius) : 0.0f;
+        updateIndex();
+    }
 
-    void setVoxelSize(float voxel_size) { voxel_size_ = voxel_size; }
-    void setRobotRadius(float radius) { robot_radius_ = radius; }
+    void score(CriticData& data) override
+    {
+        if (!active() || !hasObstacles(data.dynamic_obstacles)) return;
+        const Pose2D goal = data.goal ? *data.goal : data.path.getGoal();
+        const bool near_goal =
+            std::hypot(data.state.pose.x - goal.x, data.state.pose.y - goal.y) < near_goal_distance_;
+        const size_t batch_size = data.trajectories.x.shape(0);
+        const size_t steps = data.trajectories.x.shape(1);
+        size_t collision_count = 0;
+
+        for (size_t i = 0; i < batch_size; ++i) {
+            float cost = 0.0f;
+            for (size_t j = 0; j < steps; ++j) {
+                const bool soft = !near_goal && (j % check_step_ == 0 || j + 1 == steps);
+                const double limit = soft ? d_margin_ : d_hard_;
+                const auto result = clearanceAt(data.trajectories, i, j, data.dynamic_obstacles, limit);
+                if (result.distance <= d_hard_) {
+                    if (data.collisions) (*data.collisions)[i] = true;
+                    ++collision_count;
+                    cost = collision_cost_;
+                    break;
+                }
+                if (soft && result.distance < d_margin_) {
+                    const double gap = result.distance - d_hard_;
+                    const double margin = d_margin_ - d_hard_;
+                    cost += weight_ * std::exp(-cost_scaling_ * gap) * (1.0 - gap / margin);
+                }
+            }
+            data.costs(i) += cost;
+        }
+        if (collision_count == batch_size && batch_size > 0) data.fail_flag = true;
+    }
+
+    bool collides(const Trajectories& trajectory,
+                  const std::vector<ObstaclePrediction>& dynamic_obstacles) const
+    {
+        if (!active() || !hasObstacles(&dynamic_obstacles)) return false;
+        for (size_t j = 0; j < trajectory.x.shape(1); ++j) {
+            if (clearanceAt(trajectory, 0, j, &dynamic_obstacles, d_hard_).distance <= d_hard_) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Twist2D samplingDirection(const Trajectories& nominal, size_t step,
+                              const std::vector<ObstaclePrediction>& dynamic_obstacles) const
+    {
+        if (!samplingEnabled() || !hasObstacles(&dynamic_obstacles)) return {};
+        const auto result = clearanceAt(nominal, 0, step, &dynamic_obstacles, d_margin_);
+        if (result.distance >= d_margin_) return {};
+
+        const double band = std::max(1e-6, double(d_margin_) - d_hard_);
+        const double gain = grad_weight_ * std::clamp((d_margin_ - result.distance) / band, 0.0, 1.0);
+        const auto& g = result.gradient;
+        const auto& p = result.point;
+        // Derivative with respect to robot motion in the body frame.
+        const double yaw = (g.x() * p.y() - g.y() * p.x()) / std::max(0.05, footprint_radius_);
+        return {float(-gain * g.x()), float(-gain * g.y()),
+                float(gain * std::clamp(yaw, -1.0, 1.0))};
+    }
 
 private:
-    bool canBuildEsdf() const
+    using Cell = std::array<double, 2>;
+    struct CellHash
     {
-        return init_requested_ && !footprint_eigen_.empty() && params_set_;
-    }
-
-    void tryBuildEsdf()
-    {
-        if (esdf_initialized_ || !canBuildEsdf()) return;
-
-        esdf_map_.initialize(esdf_width_, esdf_height_, esdf_resolution_);
-        esdf_map_.generateFromPolygon(footprint_eigen_);
-        esdf_initialized_ = true;
-
-        obstacle_range_sq_ = obstacle_range_ * obstacle_range_;
-
-        prefilter_grid_.resize(static_cast<size_t>(prefilter_w_) * prefilter_h_,
-                               std::numeric_limits<float>::max());
-    }
-
-    void buildPreFilterGrid(float robot_x, float robot_y)
-    {
-        prefilter_ox_ = robot_x - prefilter_w_ * prefilter_res_ * 0.5f;
-        prefilter_oy_ = robot_y - prefilter_h_ * prefilter_res_ * 0.5f;
-
-        std::fill(prefilter_grid_.begin(), prefilter_grid_.end(),
-                  std::numeric_limits<float>::max());
-
-        for (const auto& obs : obstacles_)
+        size_t operator()(const Cell& cell) const
         {
-            int ix = static_cast<int>((obs.x - prefilter_ox_) / prefilter_res_);
-            int iy = static_cast<int>((obs.y - prefilter_oy_) / prefilter_res_);
-            if (ix >= 0 && ix < prefilter_w_ && iy >= 0 && iy < prefilter_h_)
-                prefilter_grid_[static_cast<size_t>(iy) * prefilter_w_ + ix] = 0.0f;
+            const size_t x = std::hash<double>{}(cell[0]);
+            const size_t y = std::hash<double>{}(cell[1]);
+            return x ^ (y + 0x9e3779b9u + (x << 6) + (x >> 2));
         }
+    };
 
-        std::queue<std::pair<int,int>> q;
-        for (int iy = 0; iy < prefilter_h_; ++iy)
-            for (int ix = 0; ix < prefilter_w_; ++ix)
-                if (prefilter_grid_[static_cast<size_t>(iy) * prefilter_w_ + ix] == 0.0f)
-                    q.push({ix, iy});
+    struct Clearance
+    {
+        double distance = std::numeric_limits<double>::infinity();
+        Eigen::Vector2d point = Eigen::Vector2d::Zero();
+        Eigen::Vector2d gradient = Eigen::Vector2d::Zero();
+    };
 
-        static const int dx[4] = {1, 0, -1, 0};
-        static const int dy[4] = {0, 1, 0, -1};
-        while (!q.empty())
-        {
-            auto [x, y] = q.front(); q.pop();
-            float cur_dist = prefilter_grid_[static_cast<size_t>(y) * prefilter_w_ + x];
-            for (int k = 0; k < 4; ++k)
-            {
-                int nx = x + dx[k];
-                int ny = y + dy[k];
-                if (nx < 0 || nx >= prefilter_w_ || ny < 0 || ny >= prefilter_h_)
-                    continue;
-                float nd = cur_dist + prefilter_res_;
-                size_t idx = static_cast<size_t>(ny) * prefilter_w_ + nx;
-                if (nd < prefilter_grid_[idx])
-                {
-                    prefilter_grid_[idx] = nd;
-                    q.push({nx, ny});
+    bool hasObstacles(const std::vector<ObstaclePrediction>* dynamic) const
+    {
+        return !bins_.empty() || (dynamic && !dynamic->empty());
+    }
+
+    Cell cellAt(double x, double y) const
+    {
+        return {std::floor(x / cell_size_), std::floor(y / cell_size_)};
+    }
+
+    void updateIndex()
+    {
+        bins_.clear();
+        if (!isEsdfInitialized()) return;
+        const double reach = std::max(footprint_radius_, double(robot_radius_)) + std::max(0.0f, d_margin_);
+        cell_size_ = std::max({0.05, reach * 0.5, double(voxel_size_),
+                               std::min(reach, double(preferred_cell_size_))});
+        for (const auto& p : obstacles_) {
+            if (std::isfinite(p.x) && std::isfinite(p.y)) bins_[cellAt(p.x, p.y)].push_back(p);
+        }
+    }
+
+    Clearance clearanceAt(const Trajectories& trajectories, size_t row, size_t step,
+                          const std::vector<ObstaclePrediction>* dynamic, double limit) const
+    {
+        const double x = trajectories.x(row, step);
+        const double y = trajectories.y(row, step);
+        const double yaw = trajectories.yaws(row, step);
+        const double reach = std::max(footprint_radius_, double(robot_radius_)) + std::max(0.0, limit) + 1e-9;
+        const double cos_yaw = std::cos(yaw);
+        const double sin_yaw = std::sin(yaw);
+        Clearance best;
+        const auto consider = [&](double ox, double oy, double radius) {
+            const double dx = ox - x;
+            const double dy = oy - y;
+            const double search = std::max(0.0, footprint_radius_ +
+                                             std::min(limit, best.distance) + radius + 1e-9);
+            if (!(dx * dx + dy * dy <= search * search)) return;
+            const Eigen::Vector2d point(dx * cos_yaw + dy * sin_yaw,
+                                       -dx * sin_yaw + dy * cos_yaw);
+            double distance;
+            Eigen::Vector2d grad;
+            if (esdf_map_.query(point, distance, grad) && distance - radius < best.distance) {
+                best = {distance - radius, point, grad};
+            }
+        };
+
+        if (!bins_.empty()) {
+            const Cell first = cellAt(x - reach, y - reach);
+            const Cell last = cellAt(x + reach, y + reach);
+            for (int iy = 0; iy <= last[1] - first[1]; ++iy) {
+                for (int ix = 0; ix <= last[0] - first[0]; ++ix) {
+                    const auto bin = bins_.find({first[0] + ix, first[1] + iy});
+                    if (bin == bins_.end()) continue;
+                    for (const auto& p : bin->second) consider(p.x, p.y, 0.0);
                 }
             }
         }
-    }
 
-    float getPreFilterDistance(float wx, float wy) const
-    {
-        int ix = static_cast<int>((wx - prefilter_ox_) / prefilter_res_);
-        int iy = static_cast<int>((wy - prefilter_oy_) / prefilter_res_);
-        if (ix < 0 || ix >= prefilter_w_ || iy < 0 || iy >= prefilter_h_)
-            return std::numeric_limits<float>::max();
-        return prefilter_grid_[static_cast<size_t>(iy) * prefilter_w_ + ix];
+        if (dynamic) {
+            const auto time = trajectories.times(row, step);
+            for (const auto& obs : *dynamic) {
+                if (!std::isfinite(obs.radius)) continue;
+                const auto pred = obs.positionAt(time);
+                consider(pred.x, pred.y, std::max(0.0f, obs.radius));
+            }
+        }
+        return best;
     }
 
     RcEsdfMap esdf_map_;
-    std::vector<Eigen::Vector2d> footprint_eigen_;
     std::vector<Point2D> obstacles_;
-    std::unordered_map<uint64_t, size_t> voxel_set_;
-
-    std::vector<float> prefilter_grid_;
-    float prefilter_res_ = 0.1f;
-    int prefilter_w_ = 60;
-    int prefilter_h_ = 60;
-    float prefilter_ox_ = 0.0f;
-    float prefilter_oy_ = 0.0f;
-
+    std::unordered_map<Cell, std::vector<Point2D>, CellHash> bins_;
+    double footprint_radius_ = 0.0;
+    double cell_size_ = 0.05;
+    float preferred_cell_size_ = 2.0f;
     float weight_ = 5.0f;
     float collision_cost_ = 100000.0f;
     float d_hard_ = 0.0f;
     float d_margin_ = 0.3f;
     float cost_scaling_ = 5.0f;
     float near_goal_distance_ = 0.3f;
-    float obstacle_range_ = 5.0f;
-    float obstacle_range_sq_ = 25.0f;
-    int check_step_ = 1;
+    size_t check_step_ = 1;
     float voxel_size_ = 0.1f;
     float grad_weight_ = 0.5f;
     float robot_radius_ = 0.25f;
-    float fallback_radius_ = 0.375f;  // 外接圆半径，ESDF查询越界时保守回退
-    float prefilter_threshold_ = 2.0f;
-
-    double esdf_width_ = 10.0;
-    double esdf_height_ = 10.0;
-    double esdf_resolution_ = 0.05;
-
-    bool esdf_initialized_ = false;
-    bool init_requested_ = false;
-    bool params_set_ = false;
 };
 
-} // namespace mppi
+}
 
-#endif // MPPI_CRITICS_ESDF_CRITIC_HPP_
+#endif
