@@ -5,6 +5,7 @@
 #ifndef MPPI_CRITICS_TWIRLING_CRITIC_HPP_
 #define MPPI_CRITICS_TWIRLING_CRITIC_HPP_
 
+#include <algorithm>
 #include <cmath>
 
 #include <xtensor/xtensor.hpp>
@@ -50,7 +51,9 @@ public:
         for (size_t i = 0; i < batch_size; ++i) {
             float avg_abs_wz = 0.0f;
             for (size_t j = 0; j < traj_len; ++j) {
-                avg_abs_wz += std::abs(data.state.wz(i, j));
+                const float speed = std::hypot(data.state.vx(i, j), data.state.vy(i, j));
+                const float spin = 1.0f - std::min(1.0f, speed / 0.25f);
+                avg_abs_wz += spin * std::abs(data.state.wz(i, j));
             }
             avg_abs_wz /= traj_len;
             data.costs(i) += weight_ * avg_abs_wz;

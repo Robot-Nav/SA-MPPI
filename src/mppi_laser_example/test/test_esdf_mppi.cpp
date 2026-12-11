@@ -110,6 +110,26 @@ void scoring()
     expect(critic.samplingDirection(traj, 2, {}).wz > 0.0f, "yaw gradient sign");
 }
 
+void softCostDuration()
+{
+    EsdfCritic critic;
+    configure(critic);
+    critic.setObstacles({{0.3f, 0.0f}});
+    const auto path = pathTo(3.0f);
+    const auto score = [&](size_t steps, float dt) {
+        State state;
+        state.reset(1, steps);
+        Trajectories trajectory;
+        trajectory.reset(1, steps);
+        xt::xtensor<float, 1> costs = xt::zeros<float>({1});
+        CriticData data{state, trajectory, path, costs, dt, false, {}, {}};
+        critic.score(data);
+        return costs(0);
+    };
+    expect(std::abs(score(21, 0.05f) - score(11, 0.1f)) < 1e-6f,
+           "soft cost over a fixed duration is independent of the sampling interval");
+}
+
 OptimizerSettings settings()
 {
     OptimizerSettings s;
@@ -199,6 +219,32 @@ void sampling()
            "gradient changes actual sampled trajectories before rollout");
 }
 
+void detourSampling()
+{
+    CriticManager manager;
+    auto critic = std::make_unique<EsdfCritic>();
+    auto* esdf = critic.get();
+    configure(*esdf);
+    esdf->setObstacles({{0.95f, 0.0f}});
+    manager.addCritic(std::move(critic));
+    auto s = settings();
+    s.batch_size = 192;
+    s.time_steps = 24;
+    s.model_dt = 0.05f;
+    s.sampling_std.wz = 0.1f;
+    Optimizer optimizer;
+    optimizer.initialize(s, std::make_shared<DiffDriveMotionModel>(), &manager, esdf);
+    optimizer.evalControl({}, {}, pathTo(3.0f));
+    const auto& samples = optimizer.getGeneratedTrajectories();
+    float left = 0.0f, right = 0.0f;
+    for (size_t i = s.batch_size / 2; i < s.batch_size; ++i) {
+        left = std::max(left, samples.y(i, s.time_steps - 1));
+        right = std::min(right, samples.y(i, s.time_steps - 1));
+    }
+    expect(left > 0.25f && right < -0.25f,
+           "stationary nominal rollout still explores both sides of a frontal obstacle");
+}
+
 void ackermann()
 {
     AckermannMotionModel model(0.5f);
@@ -215,8 +261,10 @@ int main()
     try {
         geometry();
         scoring();
+        softCostDuration();
         optimization();
         sampling();
+        detourSampling();
         ackermann();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

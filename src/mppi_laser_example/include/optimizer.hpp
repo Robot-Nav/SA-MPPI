@@ -370,6 +370,7 @@ private:
                         if (isHolonomic()) state_.cvy(i, j) += stddev.vy * direction.vy;
                     }
                 }
+                addDetourSamples(first_biased);
             }
         }
 
@@ -377,6 +378,61 @@ private:
         motion_model_->applyConstraints(state_.cvx, state_.cvy, state_.cwz);
         motion_model_->predict(state_);
         integrateStateVelocities();
+    }
+
+    void addDetourSamples(size_t first_biased)
+    {
+        const auto& limits = settings_.constraints;
+        if (isHolonomic() || limits.vx_max <= 0.0f || limits.wz_max <= 0.0f ||
+            settings_.time_steps < 3 || settings_.sampling_std.wz == 0.0f) return;
+
+        const float horizon = (settings_.time_steps - 1) * settings_.model_dt;
+        const float cruise = 0.55f * limits.vx_max;
+        size_t target = 0;
+        while (target + 1 < path_.size() &&
+               std::hypot(path_.x(target) - state_.pose.x, path_.y(target) - state_.pose.y) < cruise * horizon) {
+            ++target;
+        }
+        const float dx = path_.x(target) - state_.pose.x;
+        const float dy = path_.y(target) - state_.pose.y;
+        const float course = std::atan2(dy, dx);
+        const float travel = std::min(std::hypot(dx, dy), cruise * horizon);
+        if (travel < 0.10f) return;
+
+        bool blocked = false;
+        for (size_t j = 1; j < settings_.time_steps; ++j) {
+            const float t = j * settings_.model_dt;
+            const float dist = std::min(travel, cruise * t);
+            const Pose2D preview(state_.pose.x + dist * std::cos(course),
+                                 state_.pose.y + dist * std::sin(course), course);
+            const auto steering = esdf_critic_->samplingDirection(preview, t, dynamic_obstacles_);
+            if (steering.vx < -0.05f) {
+                blocked = true;
+                break;
+            }
+        }
+        if (!blocked) return;
+
+        // Coherent turns explore both sides when the forward clearance gradient is symmetric.
+        constexpr std::array<float, 6> turns{0.45f, -0.45f, 0.85f, -0.85f, 1.2f, -1.2f};
+        for (size_t group = 0; group < turns.size(); ++group) {
+            float yaw = state_.pose.theta;
+            float wz = state_.speed.wz;
+            for (size_t j = 0; j + 2 < settings_.time_steps; ++j) {
+                const float t = j * settings_.model_dt;
+                const float taper = std::min(1.0f, (horizon - t) / (0.55f * horizon));
+                const float error = shortestAngularDistance(yaw, course + turns[group] * taper);
+                const float turn = std::clamp(2.8f * error, -limits.wz_max, limits.wz_max);
+                const float speed = cruise * std::clamp(std::cos(error), 0.25f, 1.0f);
+                for (size_t i = first_biased + group; i < settings_.batch_size; i += turns.size()) {
+                    state_.cvx(i, j) += speed - control_sequence_.vx(j);
+                    state_.cwz(i, j) += turn - control_sequence_.wz(j);
+                }
+                yaw += wz * settings_.model_dt;
+                const float max_delta = limits.az_max * settings_.model_dt;
+                wz += std::clamp(turn - wz, -max_delta, max_delta);
+            }
+        }
     }
 
     void rolloutNominal()

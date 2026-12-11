@@ -103,7 +103,10 @@ public:
                 if (soft && result.distance < d_margin_) {
                     const double gap = result.distance - d_hard_;
                     const double margin = d_margin_ - d_hard_;
-                    cost += weight_ * std::exp(-cost_scaling_ * gap) * (1.0 - gap / margin);
+                    const size_t remainder = j % check_step_;
+                    const size_t span = remainder == 0 ? std::min(j, check_step_) : remainder;
+                    cost += weight_ * data.model_dt * span *
+                            std::exp(-cost_scaling_ * gap) * (1.0 - gap / margin);
                 }
             }
             data.costs(i) += cost;
@@ -126,8 +129,15 @@ public:
     Twist2D samplingDirection(const Trajectories& nominal, size_t step,
                               const std::vector<ObstaclePrediction>& dynamic_obstacles) const
     {
+        return samplingDirection({nominal.x(0, step), nominal.y(0, step), nominal.yaws(0, step)},
+                                 nominal.times(0, step), dynamic_obstacles);
+    }
+
+    Twist2D samplingDirection(const Pose2D& pose, float time,
+                              const std::vector<ObstaclePrediction>& dynamic_obstacles) const
+    {
         if (!samplingEnabled() || !hasObstacles(&dynamic_obstacles)) return {};
-        const auto result = clearanceAt(nominal, 0, step, &dynamic_obstacles, d_margin_);
+        const auto result = clearanceAt(pose, time, &dynamic_obstacles, d_margin_);
         if (result.distance >= d_margin_) return {};
 
         const double band = std::max(1e-6, double(d_margin_) - d_hard_);
@@ -184,9 +194,16 @@ private:
     Clearance clearanceAt(const Trajectories& trajectories, size_t row, size_t step,
                           const std::vector<ObstaclePrediction>* dynamic, double limit) const
     {
-        const double x = trajectories.x(row, step);
-        const double y = trajectories.y(row, step);
-        const double yaw = trajectories.yaws(row, step);
+        return clearanceAt({trajectories.x(row, step), trajectories.y(row, step),
+                            trajectories.yaws(row, step)}, trajectories.times(row, step), dynamic, limit);
+    }
+
+    Clearance clearanceAt(const Pose2D& pose, float time,
+                          const std::vector<ObstaclePrediction>* dynamic, double limit) const
+    {
+        const double x = pose.x;
+        const double y = pose.y;
+        const double yaw = pose.theta;
         const double reach = std::max(footprint_radius_, double(robot_radius_)) + std::max(0.0, limit) + 1e-9;
         const double cos_yaw = std::cos(yaw);
         const double sin_yaw = std::sin(yaw);
@@ -219,7 +236,6 @@ private:
         }
 
         if (dynamic) {
-            const auto time = trajectories.times(row, step);
             for (const auto& obs : *dynamic) {
                 if (!std::isfinite(obs.radius)) continue;
                 const auto pred = obs.positionAt(time);
