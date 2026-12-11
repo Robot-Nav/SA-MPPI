@@ -6,6 +6,7 @@
 #ifndef MPPI_CRITICS_VELOCITY_DEADBAND_CRITIC_HPP_
 #define MPPI_CRITICS_VELOCITY_DEADBAND_CRITIC_HPP_
 
+#include <algorithm>
 #include <cmath>
 
 #include <xtensor/xtensor.hpp>
@@ -56,7 +57,9 @@ public:
                 // 惩罚速度低于死区阈值的情况
                 float vx_penalty = std::max(0.0f, deadband_vx_ - std::abs(vx));
                 float vy_penalty = std::max(0.0f, deadband_vy_ - std::abs(vy));
-                float wz_penalty = std::max(0.0f, deadband_wz_ - std::abs(wz));
+                const float angular_speed = std::abs(wz);
+                const float wz_penalty =
+                    std::max(0.0f, std::min(angular_speed, deadband_wz_ - angular_speed));
 
                 cost += (vx_penalty + vy_penalty + wz_penalty) * data.model_dt;
             }

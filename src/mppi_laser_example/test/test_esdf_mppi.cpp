@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "critics/velocity_deadband_critic.hpp"
 #include "optimizer.hpp"
 
 namespace
@@ -256,6 +257,104 @@ void detourSampling()
            "clearance gradient strength changes the steering samples");
 }
 
+class DetourScore : public CriticFunction
+{
+public:
+    void initialize() override {}
+
+    void score(CriticData& data) override
+    {
+        const size_t end = data.trajectories.y.shape(1) - 1;
+        for (size_t i = 0; i < data.costs.size(); ++i) {
+            const float y = data.trajectories.y(i, end);
+            if (std::abs(y) < 0.18f) {
+                data.costs(i) += 10.0f;
+                continue;
+            }
+            const int side = y > 0.0f ? 1 : -1;
+            if (side != preferred) data.costs(i) += opposite_cost;
+            if (side == blocked) (*data.collisions)[i] = true;
+        }
+    }
+
+    int preferred = 1;
+    int blocked = 0;
+    float opposite_cost = 0.1f;
+};
+
+void detourHysteresis()
+{
+    CriticManager manager;
+    auto critic = std::make_unique<EsdfCritic>();
+    auto* esdf = critic.get();
+    configure(*esdf, 0.0f);
+    esdf->setObstacles({{0.95f, 0.0f}});
+    manager.addCritic(std::move(critic));
+    auto scores = std::make_unique<DetourScore>();
+    auto* guidance = scores.get();
+    manager.addCritic(std::move(scores));
+
+    auto s = settings();
+    s.batch_size = 256;
+    s.time_steps = 24;
+    s.model_dt = 0.05f;
+    s.temperature = 0.1f;
+    s.sampling_std.vx = 0.1f;
+    s.sampling_std.wz = 0.1f;
+    Optimizer optimizer;
+    optimizer.initialize(s, std::make_shared<DiffDriveMotionModel>(), &manager, esdf);
+
+    const auto path = pathTo(3.0f);
+    const auto optimize = [&] {
+        optimizer.evalControl({}, {}, path);
+        return optimizer.getOptimizedTrajectory()(s.time_steps - 1, 1);
+    };
+
+    expect(optimize() > 0.18f, "first feasible preferred side is selected");
+    guidance->preferred = -1;
+    expect(optimize() > 0.18f, "small score changes keep the selected side");
+    guidance->opposite_cost = 8.0f;
+    expect(optimize() > 0.18f && optimize() > 0.18f, "a brief advantage cannot reverse the detour");
+    expect(optimize() < -0.18f, "sustained improvement allows switching sides");
+    guidance->blocked = -1;
+    expect(optimize() > 0.18f, "collision on the selected side switches to the feasible side");
+}
+
+void steeringDeadband()
+{
+    State state;
+    state.reset(3, 1);
+    state.wz(1, 0) = 0.04f;
+    state.wz(2, 0) = 0.2f;
+    Trajectories trajectories;
+    trajectories.reset(3, 1);
+    auto path = pathTo(3.0f);
+    xt::xtensor<float, 1> costs = xt::zeros<float>({3});
+    float dt = 0.05f;
+    CriticData data{state, trajectories, path, costs, dt, false, {}, {}};
+    VelocityDeadbandCritic critic;
+    critic.setParams(1.0f, 0.0f, 0.0f, 0.1f);
+    critic.score(data);
+    expect(costs(0) == 0.0f && costs(1) > 0.0f && costs(2) == 0.0f,
+           "zero rotation does not incur angular deadband cost");
+}
+
+void steeringAcceleration()
+{
+    CriticManager critic_manager;
+    Optimizer optimizer;
+    auto s = settings();
+    s.batch_size = 64;
+    s.model_dt = 0.05f;
+    s.base_constraints.az_max = 2.0f;
+    s.sampling_std.wz = 0.3f;
+    s.use_sg_filter = true;
+    optimizer.initialize(s, std::make_shared<DiffDriveMotionModel>(), &critic_manager);
+    const auto cmd = optimizer.evalControl({}, {0.0f, 0.0f, 0.4f}, pathTo(3.0f));
+    expect(cmd.wz >= 0.3f - 1e-6f && cmd.wz <= 0.5f + 1e-6f,
+           "first command respects angular acceleration after optimization and filtering");
+}
+
 void ackermann()
 {
     AckermannMotionModel model(0.5f);
@@ -276,6 +375,9 @@ int main()
         optimization();
         sampling();
         detourSampling();
+        detourHysteresis();
+        steeringDeadband();
+        steeringAcceleration();
         ackermann();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

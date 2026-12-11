@@ -61,6 +61,8 @@ public:
             settings.iteration_count == 0 || settings.thread_count == 0 ||
             !std::isfinite(settings.model_dt) || settings.model_dt <= 0.0f ||
             !std::isfinite(settings.temperature) || settings.temperature <= 0.0f ||
+            !std::isfinite(settings.base_constraints.az_max) || settings.base_constraints.az_max < 0.0f ||
+            !std::isfinite(settings.base_constraints.wz_max) || settings.base_constraints.wz_max < 0.0f ||
             !std::isfinite(sd.vx) || sd.vx < 0.0f || !std::isfinite(sd.vy) || sd.vy < 0.0f ||
             !std::isfinite(sd.wz) || sd.wz < 0.0f) {
             throw std::invalid_argument("Invalid MPPI optimizer settings");
@@ -91,6 +93,8 @@ public:
         generated_trajectories_.reset(settings_.batch_size, settings_.time_steps);
         nominal_state_.reset(1, settings_.time_steps);
         nominal_trajectory_.reset(1, settings_.time_steps);
+        sample_sides_.assign(settings_.batch_size, 0);
+        clearDetourSide();
         control_history_[0] = {0.0f, 0.0f, 0.0f};
         control_history_[1] = {0.0f, 0.0f, 0.0f};
         control_history_[2] = {0.0f, 0.0f, 0.0f};
@@ -115,6 +119,8 @@ public:
             throw std::invalid_argument("MPPI requires finite odometry");
         }
         prepare(robot_pose, robot_speed, path, path_pts_valid);
+        detour_seen_ = false;
+        side_compared_ = false;
 
         const bool check_esdf = esdf_critic_ && esdf_critic_->active();
         float prev_min_cost = std::numeric_limits<float>::infinity();
@@ -130,6 +136,13 @@ public:
             }
             if (std::abs(prev_min_cost - min_cost) < 0.01f && min_cost < 100.0f) break;
             prev_min_cost = min_cost;
+        }
+
+        if (!side_compared_) switch_cycles_ = 0;
+        if (detour_seen_) {
+            clear_cycles_ = 0;
+        } else {
+            if (detour_side_ != 0 && ++clear_cycles_ >= 5) clearDetourSide();
         }
 
         if (settings_.use_sg_filter && settings_.time_steps >= 5) {
@@ -187,7 +200,9 @@ private:
     {
         state_.pose = robot_pose;
         state_.speed = robot_speed;
-        goal_ = path.getGoal();
+        const auto goal = path.getGoal();
+        if (std::hypot(goal.x - goal_.x, goal.y - goal_.y) > 0.3f) clearDetourSide();
+        goal_ = goal;
 
         // 找到机器人当前位置在路径上的最近点索引（用于同步裁剪 path_pts_valid）
         size_t closest_idx = 0;
@@ -348,6 +363,7 @@ private:
 
     void generateNoisedTrajectories()
     {
+        std::fill(sample_sides_.begin(), sample_sides_.end(), 0);
         noise_generator_.setNoisedControls(state_, control_sequence_);
         noise_generator_.generateNextNoises();
 
@@ -415,6 +431,7 @@ private:
         }
         if (clearance_gradient.x() >= -EPSILON) return;
 
+        detour_seen_ = true;
         const Eigen::Vector2f tangent(clearance_gradient.y(), -clearance_gradient.x());
         const Eigen::Vector2f forward = Eigen::Vector2f::UnitX() + 0.5f * clearance_gradient;
         const size_t last = settings_.time_steps - 1;
@@ -422,6 +439,7 @@ private:
             // The last angular noise is independent of the controls used in the rollout.
             const float noise = (state_.cwz(i, last) - control_sequence_.wz(last)) /
                                 settings_.sampling_std.wz;
+            sample_sides_[i] = noise < 0.0f ? -1 : 1;
             const float scale = std::copysign(1.0f + std::min(std::abs(noise), 2.0f), noise);
             const Eigen::Vector2f direction = forward + scale * tangent;
             const float heading_bias = std::atan2(direction.y(), direction.x());
@@ -442,6 +460,36 @@ private:
                 wz += std::clamp(turn - wz, -max_delta, max_delta);
             }
         }
+    }
+
+    void clearDetourSide()
+    {
+        detour_side_ = 0;
+        switch_cycles_ = 0;
+        clear_cycles_ = 0;
+    }
+
+    int selectDetourSide(float left, float right, float temperature)
+    {
+        if (!std::isfinite(left) && !std::isfinite(right)) return 0;
+
+        const float current = detour_side_ > 0 ? left : right;
+        const float other = detour_side_ > 0 ? right : left;
+        if (detour_side_ == 0 || !std::isfinite(current)) {
+            detour_side_ = left <= right ? 1 : -1;
+            switch_cycles_ = 0;
+        } else if (!side_compared_) {
+            if (other + 2.0f * temperature < current) {
+                if (++switch_cycles_ >= 3) {
+                    detour_side_ = -detour_side_;
+                    switch_cycles_ = 0;
+                }
+            } else {
+                switch_cycles_ = 0;
+            }
+        }
+        side_compared_ = true;
+        return detour_side_;
     }
 
     void rolloutNominal()
@@ -467,6 +515,13 @@ private:
         auto & s = settings_;
         state.cvx = xt::clip(state.cvx, s.constraints.vx_min, s.constraints.vx_max);
         state.cwz = xt::clip(state.cwz, -s.constraints.wz_max, s.constraints.wz_max);
+        const float yaw_step = s.constraints.az_max * s.model_dt;
+        const float wz_max = s.constraints.wz_max;
+        const float wz_lo = std::clamp(state.speed.wz - yaw_step, -wz_max, wz_max);
+        const float wz_hi = std::clamp(state.speed.wz + yaw_step, -wz_max, wz_max);
+        for (size_t i = 0; i < state.cwz.shape(0); ++i) {
+            state.cwz(i, 0) = std::clamp(state.cwz(i, 0), wz_lo, wz_hi);
+        }
         if (isHolonomic()) {
             state.cvy = xt::clip(state.cvy, -s.constraints.vy_max, s.constraints.vy_max);
         }
@@ -528,6 +583,10 @@ private:
         size_t best = settings_.batch_size;
         float min_cost = std::numeric_limits<float>::infinity();
         float max_cost = -min_cost;
+        float left = min_cost, right = min_cost;
+        const float yaw_step = settings_.constraints.az_max * settings_.model_dt;
+        const float steering_weight = settings_.time_steps > 1 && yaw_step > EPSILON ?
+            settings_.steering_smoothness_weight / ((settings_.time_steps - 1) * yaw_step * yaw_step) : 0.0f;
         for (size_t i = 0; i < settings_.batch_size; ++i) {
             if (!std::isfinite(costs_(i))) continue;
             addControlCost(state_.cvx, control_sequence_.vx, settings_.sampling_std.vx, i);
@@ -535,7 +594,17 @@ private:
             if (isHolonomic()) {
                 addControlCost(state_.cvy, control_sequence_.vy, settings_.sampling_std.vy, i);
             }
+            if (steering_weight > 0.0f) {
+                float variation = 0.0f;
+                for (size_t j = 1; j < settings_.time_steps; ++j) {
+                    const float delta = state_.wz(i, j) - state_.wz(i, j - 1);
+                    variation += delta * delta;
+                }
+                costs_(i) += steering_weight * variation;
+            }
             if (!std::isfinite(costs_(i))) continue;
+            if (sample_sides_[i] > 0) left = std::min(left, costs_(i));
+            if (sample_sides_[i] < 0) right = std::min(right, costs_(i));
             max_cost = std::max(max_cost, costs_(i));
             if (costs_(i) < min_cost) {
                 min_cost = costs_(i);
@@ -552,11 +621,24 @@ private:
         }
         temperature = std::max(temperature, 1e-3f);
 
+        const int side = selectDetourSide(left, right, temperature);
+        if (side != 0 && sample_sides_[best] == -side) {
+            min_cost = std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < costs_.size(); ++i) {
+                if (sample_sides_[i] != -side && costs_(i) < min_cost) {
+                    min_cost = costs_(i);
+                    best = i;
+                }
+            }
+        }
+
         // Subtracting a common offset leaves the normalized weights unchanged.
         std::vector<float> weights(settings_.batch_size, 0.0f);
         float sum_weights = 0.0f;
         for (size_t i = 0; i < weights.size(); ++i) {
-            if (std::isfinite(costs_(i))) weights[i] = std::exp((min_cost - costs_(i)) / temperature);
+            if ((side == 0 || sample_sides_[i] != -side) && std::isfinite(costs_(i))) {
+                weights[i] = std::exp((min_cost - costs_(i)) / temperature);
+            }
             sum_weights += weights[i];
         }
         for (size_t j = 0; j < settings_.time_steps; ++j) {
@@ -709,6 +791,12 @@ private:
     Pose2D goal_;
     std::vector<bool> collisions_;
     std::vector<ObstaclePrediction> dynamic_obstacles_;
+    std::vector<int> sample_sides_;
+    int detour_side_ = 0;
+    unsigned int switch_cycles_ = 0;
+    unsigned int clear_cycles_ = 0;
+    bool detour_seen_ = false;
+    bool side_compared_ = false;
 
     std::array<Control, 4> control_history_;
 

@@ -54,6 +54,7 @@ private:
         pnh_.param("model_dt", settings.model_dt, 0.05f);
         pnh_.param("temperature", settings.temperature, 0.3f);
         pnh_.param("gamma", settings.gamma, 0.015f);
+        pnh_.param("steering_smoothness_weight", settings.steering_smoothness_weight, 0.6f);
 
         // 路径裁剪距离参数
         pnh_.param("prune_distance", prune_distance_, 2.0f);

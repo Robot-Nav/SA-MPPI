@@ -33,6 +33,7 @@ mppi_ros1_node:
   #   - 值越小，收敛越快，但可能陷入局部最优
   #   - 建议范围: 0.1-1.0
   temperature: 0.2
+  steering_smoothness_weight: 0.6 # 角速度变化代价权重
 
   # 自适应温度参数
   adaptive_temperature: false       # 是否启用自适应温度

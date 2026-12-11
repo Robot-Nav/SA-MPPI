@@ -41,6 +41,7 @@ struct OptimizerSettings
 
     // 路径裁剪参数
     float prune_distance = 2.0f;             // 路径裁剪距离（米）
+    float steering_smoothness_weight = 0.6f;
 };
 
 } // namespace mppi
