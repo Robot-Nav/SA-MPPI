@@ -481,7 +481,7 @@ mppi_ros1_node:
   esdf_near_goal_distance: 0.5  # 只关闭软代价
 
   esdf_check_step: 2    # 软代价的采样间隔，硬碰撞逐点检查
-  esdf_grad_weight: 0.5 # [0, 1]，0 关闭梯度偏置与绕行采样
+  esdf_grad_weight: 0.5 # [0, 1]，控制梯度引导的采样偏置
   esdf_voxel_size: 0.1  # 索引栅格的最小边长（米），保留所有激光点
   esdf_obstacle_range: 5.0
   esdf_prefilter_threshold: 2.0 # 与 obstacle_range 一起决定索引尺寸

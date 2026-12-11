@@ -14,6 +14,7 @@
 #include <array>
 #include <limits>
 
+#include <Eigen/Core>
 #include <xtensor/xtensor.hpp>
 #include <xtensor/xview.hpp>
 #include <xtensor/xmath.hpp>
@@ -370,7 +371,7 @@ private:
                         if (isHolonomic()) state_.cvy(i, j) += stddev.vy * direction.vy;
                     }
                 }
-                addDetourSamples(first_biased);
+                biasSteeringAlongClearance(first_biased);
             }
         }
 
@@ -380,7 +381,7 @@ private:
         integrateStateVelocities();
     }
 
-    void addDetourSamples(size_t first_biased)
+    void biasSteeringAlongClearance(size_t first_biased)
     {
         const auto& limits = settings_.constraints;
         if (isHolonomic() || limits.vx_max <= 0.0f || limits.wz_max <= 0.0f ||
@@ -399,35 +400,43 @@ private:
         const float travel = std::min(std::hypot(dx, dy), cruise * horizon);
         if (travel < 0.10f) return;
 
-        bool blocked = false;
+        Eigen::Vector2f clearance_gradient = Eigen::Vector2f::Zero();
+        const float cos_course = std::cos(course);
+        const float sin_course = std::sin(course);
         for (size_t j = 1; j < settings_.time_steps; ++j) {
             const float t = j * settings_.model_dt;
             const float dist = std::min(travel, cruise * t);
-            const Pose2D preview(state_.pose.x + dist * std::cos(course),
-                                 state_.pose.y + dist * std::sin(course), course);
-            const auto steering = esdf_critic_->samplingDirection(preview, t, dynamic_obstacles_);
-            if (steering.vx < -0.05f) {
-                blocked = true;
-                break;
+            const Pose2D preview(state_.pose.x + dist * cos_course,
+                                 state_.pose.y + dist * sin_course, course);
+            const auto gradient = esdf_critic_->samplingDirection(preview, t, dynamic_obstacles_);
+            if (gradient.vx < clearance_gradient.x()) {
+                clearance_gradient = {gradient.vx, gradient.vy};
             }
         }
-        if (!blocked) return;
+        if (clearance_gradient.x() >= -EPSILON) return;
 
-        // Coherent turns explore both sides when the forward clearance gradient is symmetric.
-        constexpr std::array<float, 6> turns{0.45f, -0.45f, 0.85f, -0.85f, 1.2f, -1.2f};
-        for (size_t group = 0; group < turns.size(); ++group) {
+        const Eigen::Vector2f tangent(clearance_gradient.y(), -clearance_gradient.x());
+        const Eigen::Vector2f forward = Eigen::Vector2f::UnitX() + 0.5f * clearance_gradient;
+        const size_t last = settings_.time_steps - 1;
+        for (size_t i = first_biased; i < settings_.batch_size; ++i) {
+            // The last angular noise is independent of the controls used in the rollout.
+            const float noise = (state_.cwz(i, last) - control_sequence_.wz(last)) /
+                                settings_.sampling_std.wz;
+            const float scale = std::copysign(1.0f + std::min(std::abs(noise), 2.0f), noise);
+            const Eigen::Vector2f direction = forward + scale * tangent;
+            const float heading_bias = std::atan2(direction.y(), direction.x());
             float yaw = state_.pose.theta;
             float wz = state_.speed.wz;
             for (size_t j = 0; j + 2 < settings_.time_steps; ++j) {
                 const float t = j * settings_.model_dt;
                 const float taper = std::min(1.0f, (horizon - t) / (0.55f * horizon));
-                const float error = shortestAngularDistance(yaw, course + turns[group] * taper);
+                const float error = shortestAngularDistance(yaw, course + heading_bias * taper);
                 const float turn = std::clamp(2.8f * error, -limits.wz_max, limits.wz_max);
-                const float speed = cruise * std::clamp(std::cos(error), 0.25f, 1.0f);
-                for (size_t i = first_biased + group; i < settings_.batch_size; i += turns.size()) {
+                if (settings_.sampling_std.vx > 0.0f) {
+                    const float speed = cruise * std::clamp(std::cos(error), 0.25f, 1.0f);
                     state_.cvx(i, j) += speed - control_sequence_.vx(j);
-                    state_.cwz(i, j) += turn - control_sequence_.wz(j);
                 }
+                state_.cwz(i, j) += turn - control_sequence_.wz(j);
                 yaw += wz * settings_.model_dt;
                 const float max_delta = limits.az_max * settings_.model_dt;
                 wz += std::clamp(turn - wz, -max_delta, max_delta);

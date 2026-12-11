@@ -1,3 +1,4 @@
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -231,18 +232,28 @@ void detourSampling()
     s.batch_size = 192;
     s.time_steps = 24;
     s.model_dt = 0.05f;
+    s.sampling_std.vx = 0.1f;
     s.sampling_std.wz = 0.1f;
     Optimizer optimizer;
     optimizer.initialize(s, std::make_shared<DiffDriveMotionModel>(), &manager, esdf);
-    optimizer.evalControl({}, {}, pathTo(3.0f));
-    const auto& samples = optimizer.getGeneratedTrajectories();
-    float left = 0.0f, right = 0.0f;
-    for (size_t i = s.batch_size / 2; i < s.batch_size; ++i) {
-        left = std::max(left, samples.y(i, s.time_steps - 1));
-        right = std::min(right, samples.y(i, s.time_steps - 1));
-    }
-    expect(left > 0.25f && right < -0.25f,
-           "stationary nominal rollout still explores both sides of a frontal obstacle");
+    const auto lateralRange = [&](float weight) {
+        configure(*esdf, 5.0f, weight);
+        optimizer.reset();
+        optimizer.evalControl({}, {}, pathTo(3.0f));
+        const auto& samples = optimizer.getGeneratedTrajectories();
+        float left = 0.0f, right = 0.0f;
+        for (size_t i = s.batch_size / 2; i < s.batch_size; ++i) {
+            left = std::max(left, samples.y(i, s.time_steps - 1));
+            right = std::min(right, samples.y(i, s.time_steps - 1));
+        }
+        return std::array<float, 2>{left, right};
+    };
+    const auto strong = lateralRange(1.0f);
+    const auto weak = lateralRange(0.15f);
+    expect(strong[0] > 0.25f && strong[1] < -0.25f,
+           "stationary nominal rollout explores both tangents to a frontal obstacle");
+    expect(strong[0] - strong[1] > weak[0] - weak[1] + 0.2f,
+           "clearance gradient strength changes the steering samples");
 }
 
 void ackermann()
